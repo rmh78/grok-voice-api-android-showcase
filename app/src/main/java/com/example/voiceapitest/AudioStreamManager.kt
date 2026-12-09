@@ -66,7 +66,7 @@ class AudioStreamManager() {
      * Calls [onAudioData] for every ~100ms chunk of audio as base64-encoded PCM16 string.
      *
      * @param onAudioData Callback invoked with each chunk ready to send over WebSocket
-     * @return The actual sample rate used (now fixed at 24000)
+     * @return 24000 when capture starts, or 0 when RECORD_AUDIO is not granted
      */
     fun startCapture(onAudioData: (String) -> Unit): Int {
         // Calculate minimum buffer size required by the system
@@ -77,17 +77,22 @@ class AudioStreamManager() {
         )
 
         // Create AudioRecord instance
-        audioRecord = AudioRecord.Builder()
-            .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setSampleRate(SAMPLE_RATE)
-                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                    .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                    .build()
-            )
-            .setBufferSizeInBytes(minBufferSize * 2)
-            .build()
+        audioRecord = try {
+            AudioRecord.Builder()
+                .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(SAMPLE_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                        .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBufferSize * 2)
+                .build()
+        } catch (denied: SecurityException) {
+            Log.w(LOG_TAG, "RECORD_AUDIO is not granted", denied)
+            return 0
+        }
 
         audioRecord!!.startRecording()
         isCapturing = true
