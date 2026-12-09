@@ -60,3 +60,6 @@ adb shell settings put secure enabled_accessibility_services com.example.voiceap
 adb shell settings put secure accessibility_enabled 1
 ```
 
+## License
+
+This project is licensed under the [MIT License](LICENSE).
