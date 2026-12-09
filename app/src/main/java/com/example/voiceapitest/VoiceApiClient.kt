@@ -142,8 +142,12 @@ class VoiceApiClient(
     }
 
     fun startSpeak() {
-        audioManager.startCapture { base64Audio ->
+        val sampleRate = audioManager.startCapture { base64Audio ->
             webSocket?.send("""{"type":"input_audio_buffer.append","audio":"$base64Audio"}""")
+        }
+        if (sampleRate == 0) {
+            _status.value = "Microphone permission is missing"
+            return
         }
         _isSpeakActive.value = true
         _status.value = "Ready to speak"
