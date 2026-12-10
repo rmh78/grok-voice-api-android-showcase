@@ -1,0 +1,244 @@
+package com.example.voiceapitest.protocol
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
+import org.junit.Test
+
+class RealtimeProtocolTest {
+    private val json = Json
+
+    @Test
+    fun conversationCreatedIgnoresExtraFields() {
+        assertEquals(
+            ServerEvent.ConversationCreated,
+            RealtimeProtocol.parse("""{"type":"conversation.created","event_id":"evt_1"}"""),
+        )
+    }
+
+    @Test
+    fun sessionUpdatedIgnoresExtraFields() {
+        assertEquals(
+            ServerEvent.SessionUpdated,
+            RealtimeProtocol.parse("""{"type":"session.updated","session":{"voice":"Eve"}}"""),
+        )
+    }
+
+    @Test
+    fun speechStartedIgnoresExtraFields() {
+        assertEquals(
+            ServerEvent.SpeechStarted,
+            RealtimeProtocol.parse("""{"type":"input_audio_buffer.speech_started","audio_start_ms":10}"""),
+        )
+    }
+
+    @Test
+    fun speechStoppedIgnoresExtraFields() {
+        assertEquals(
+            ServerEvent.SpeechStopped,
+            RealtimeProtocol.parse("""{"type":"input_audio_buffer.speech_stopped","audio_end_ms":20}"""),
+        )
+    }
+
+    @Test
+    fun inputAudioBufferCommittedIgnoresExtraFields() {
+        assertEquals(
+            ServerEvent.InputAudioBufferCommitted,
+            RealtimeProtocol.parse("""{"type":"input_audio_buffer.committed","item_id":"item_1"}"""),
+        )
+    }
+
+    @Test
+    fun conversationItemCreatedIgnoresExtraFields() {
+        assertEquals(
+            ServerEvent.ConversationItemCreated,
+            RealtimeProtocol.parse("""{"type":"conversation.item.created","item":{"id":"item_1"}}"""),
+        )
+    }
+
+    @Test
+    fun responseAudioDeltaReturnsTheDeltaString() {
+        val event = RealtimeProtocol.parse(
+            """{"type":"response.audio.delta","delta":"YQ==","event_id":"e1"}""",
+        )
+        assertEquals(ServerEvent.ResponseAudioDelta("YQ=="), event)
+    }
+
+    @Test
+    fun responseAudioDeltaKeepsAnEmptyDelta() {
+        val event = RealtimeProtocol.parse("""{"type":"response.audio.delta","delta":""}""")
+        assertEquals(ServerEvent.ResponseAudioDelta(""), event)
+    }
+
+    @Test
+    fun responseAudioTranscriptDeltaReturnsTheDeltaString() {
+        val event = RealtimeProtocol.parse(
+            """{"type":"response.audio_transcript.delta","delta":"Say \"hi\""}""",
+        )
+        assertEquals(ServerEvent.ResponseAudioTranscriptDelta("Say \"hi\""), event)
+    }
+
+    @Test
+    fun functionCallArgumentsDoneKeepsTheArgumentsString() {
+        val argumentsJson = """{ "z": 1, "a": 2 }"""
+        val raw = json.encodeToString(
+            JsonObject.serializer(),
+            buildJsonObject {
+                put("type", "response.function_call_arguments.done")
+                put("name", "navigate_to_screen")
+                put("call_id", "call_9")
+                put("arguments", argumentsJson)
+                put("event_id", "e1")
+            },
+        )
+        val event = RealtimeProtocol.parse(raw)
+        assertEquals(
+            ServerEvent.ResponseFunctionCallArgumentsDone(
+                name = "navigate_to_screen",
+                argumentsJson = argumentsJson,
+                callId = "call_9",
+            ),
+            event,
+        )
+    }
+
+    @Test
+    fun unknownEventTypeIsPreserved() {
+        val event = RealtimeProtocol.parse("""{"type":"response.done","response":{"id":"r1"}}""")
+        assertEquals(ServerEvent.Unknown("response.done"), event)
+    }
+
+    @Test
+    fun malformedPayloadIsRejected() {
+        assertThrows(RealtimeProtocolException::class.java) {
+            RealtimeProtocol.parse("{")
+        }
+        assertThrows(RealtimeProtocolException::class.java) {
+            RealtimeProtocol.parse("[]")
+        }
+        assertThrows(RealtimeProtocolException::class.java) {
+            RealtimeProtocol.parse("""{"delta":"x"}""")
+        }
+        assertThrows(RealtimeProtocolException::class.java) {
+            RealtimeProtocol.parse("""{"type":1}""")
+        }
+    }
+
+    @Test
+    fun requiredStringFieldsAreNotCoerced() {
+        assertThrows(RealtimeProtocolException::class.java) {
+            RealtimeProtocol.parse("""{"type":"response.audio.delta"}""")
+        }
+        assertThrows(RealtimeProtocolException::class.java) {
+            RealtimeProtocol.parse("""{"type":"response.audio.delta","delta":12}""")
+        }
+        assertThrows(RealtimeProtocolException::class.java) {
+            RealtimeProtocol.parse(
+                """{"type":"response.function_call_arguments.done","name":"goto_item","arguments":{"index":1},"call_id":"c"}""",
+            )
+        }
+    }
+
+    @Test
+    fun sessionUpdateMatchesTheCurrentSessionAndOmitsTheScreenshotTool() {
+        val encoded = RealtimeProtocol.encode(ClientEvent.SessionUpdate(24_000))
+        assertJsonEquals(expectedSession(24_000), encoded)
+        assertFalse(encoded.contains("analyze_ui_with_screenshot"))
+        assertJsonEquals(
+            expectedSession(16_000),
+            RealtimeProtocol.encode(ClientEvent.SessionUpdate(16_000)),
+        )
+    }
+
+    @Test
+    fun audioAppendCarriesTheBase64Payload() {
+        val audio = "abc+def/ghi="
+        val encoded = RealtimeProtocol.encode(ClientEvent.InputAudioBufferAppend(audio))
+        assertJsonEquals(
+            """{"type":"input_audio_buffer.append","audio":"abc+def/ghi="}""",
+            encoded,
+        )
+    }
+
+    @Test
+    fun toolResultMessagesAreFunctionOutputThenResponseCreate() {
+        val output = "line\n\"quoted\" \\ slash/end"
+        val encoded = RealtimeProtocol.toolResultMessages("call_1", output).map {
+            RealtimeProtocol.encode(it)
+        }
+        assertEquals(2, encoded.size)
+        assertJsonEquals(
+            """
+            {
+              "type": "conversation.item.create",
+              "item": {
+                "type": "function_call_output",
+                "call_id": "call_1",
+                "output": "line\n\"quoted\" \\ slash/end"
+              }
+            }
+            """.trimIndent(),
+            encoded[0],
+        )
+        assertJsonEquals("""{"type":"response.create"}""", encoded[1])
+    }
+
+    private fun assertJsonEquals(expected: String, actual: String) {
+        assertEquals(json.parseToJsonElement(expected), json.parseToJsonElement(actual))
+    }
+
+    private fun expectedSession(sampleRate: Int) = """
+        {
+          "type": "session.update",
+          "session": {
+            "voice": "Eve",
+            "instructions": "You are a voice assistance inside the car. Answer short and precise. Don't ask additional questions! Use tools for navigate to screens inside the app.",
+            "turn_detection": { "type": "server_vad" },
+            "audio": {
+              "input": { "format": { "type": "audio/pcm", "rate": $sampleRate } },
+              "output": { "format": { "type": "audio/pcm", "rate": $sampleRate } }
+            },
+            "tools": [
+              { "type": "web_search" },
+              {
+                "type": "function",
+                "name": "navigate_to_screen",
+                "description": "Navigate to a specific screen inside the app.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "destination": {
+                      "type": "string",
+                      "enum": ["home", "favorites", "settings", "music"],
+                      "description": "target screen to navigate to"
+                    }
+                  },
+                  "required": ["destination"]
+                }
+              },
+              {
+                "type": "function",
+                "name": "analyze_ui_with_ui_tree",
+                "description": "Analyze the app ui-tree and describe its content elements."
+              },
+              {
+                "type": "function",
+                "name": "goto_item",
+                "description": "Goto/select/scroll to an item in the list.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "index": { "type": "number" }
+                  },
+                  "required": ["index"]
+                }
+              }
+            ]
+          }
+        }
+    """.trimIndent()
+}
