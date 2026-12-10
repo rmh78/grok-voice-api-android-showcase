@@ -46,7 +46,7 @@ class VoiceApiClient(
             .webSocketCloseTimeout(60, TimeUnit.SECONDS)
             .build()
         val request = Request.Builder()
-            .url("wss://api.x.ai/v1/realtime?model=grok-4-voice")
+            .url("wss://api.x.ai/v1/realtime?model=grok-voice-3.0")
             .addHeader("Authorization", "Bearer ${BuildConfig.XAI_API_KEY}")
             .addHeader("OpenAI-Beta", "realtime=v1")
             .build()
@@ -94,6 +94,10 @@ class VoiceApiClient(
                         Log.i(LOG_TAG, "${event.type}: $text")
                         _lastTool.value = event.name
                         handleToolCall(event.name, JSONObject(event.argumentsJson), event.callId)
+                    }
+                    is ServerEvent.Error -> {
+                        Log.e(LOG_TAG, "${event.type}: ${event.errorType} ${event.code}: ${event.message}")
+                        _status.value = event.message
                     }
                     is ServerEvent.Unknown -> {
                         Log.i(LOG_TAG, "${event.type}: $text")
