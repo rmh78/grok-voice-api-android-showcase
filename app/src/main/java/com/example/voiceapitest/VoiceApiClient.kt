@@ -1,5 +1,7 @@
 package com.example.voiceapitest
 
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import com.example.voiceapitest.AudioStreamManager.Companion.SAMPLE_RATE
 import com.example.voiceapitest.protocol.ClientEvent
@@ -24,7 +26,16 @@ class VoiceApiClient(
 
     private var webSocket: WebSocket? = null
 
-    private val toolCallBatch = ToolCallBatch { events ->
+    private val fallbackHandler = Handler(Looper.getMainLooper())
+
+    private val toolCallBatch = ToolCallBatch(
+        schedule = { delayMs, action ->
+            val runnable = Runnable(action)
+            fallbackHandler.postDelayed(runnable, delayMs)
+            val cancel: () -> Unit = { fallbackHandler.removeCallbacks(runnable) }
+            cancel
+        },
+    ) { events ->
         webSocket?.apply {
             for (event in events) {
                 if (event is ClientEvent.FunctionCallOutput) {
@@ -141,6 +152,7 @@ class VoiceApiClient(
 
     fun disconnect() {
         Log.i(LOG_TAG, "disconnect")
+        toolCallBatch.reset()
         audioManager.stopCapture()
         audioManager.stopPlayback()
         webSocket?.close(1000, "Voice Agent deactivated")
