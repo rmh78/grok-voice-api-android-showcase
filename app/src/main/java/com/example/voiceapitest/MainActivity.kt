@@ -1,6 +1,7 @@
 package com.example.voiceapitest
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -178,6 +179,7 @@ class MainActivity : ComponentActivity() {
                     "Analyze the app screenshot and describe its content briefly."
                 )
                 val bitmap = captureScreen()
+                @SuppressLint("ThreadConstraint")
                 val response = visionApiClient.analyzeImage(bitmap, userPrompt)
                 voiceApiClient.sendToolCallResponse(response, callId)
             }

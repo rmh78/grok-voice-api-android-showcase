@@ -52,10 +52,6 @@ android {
         compose = true
         buildConfig = true
     }
-
-    lint {
-        warning += "ThreadConstraint"
-    }
 }
 
 dependencies {
