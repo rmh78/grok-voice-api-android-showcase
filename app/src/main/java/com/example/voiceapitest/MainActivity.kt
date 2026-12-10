@@ -18,19 +18,23 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.createBitmap
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.rememberNavController
 import com.example.voiceapitest.protocol.ToolResult
 import com.example.voiceapitest.ui.theme.AppTheme
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
-    private val voiceApiClient = VoiceApiClient(::handleToolCall)
+    private val voiceSession: VoiceSessionViewModel by viewModels()
+    private val onToolCall: (UiToolCall) -> Unit = { call ->
+        handleToolCall(call.name, call.arguments, call.callId)
+    }
 
     private val visionApiClient = VisionApiClient()
 
@@ -49,14 +53,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private var uiTreeCollectionJob: Job? = null
-        set(value) {
-            field?.cancel()
-            field = value
-        }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        voiceSession.attachUi(onToolCall)
 
         checkAccessibilityService()
         checkPermissions()
@@ -65,13 +64,13 @@ class MainActivity : ComponentActivity() {
         setContent {
             AppTheme {
                 navController = rememberNavController()
-                val audioLevel by voiceApiClient.audioLevel.collectAsState()
+                val audioLevel by voiceSession.audioLevel.collectAsState()
                 val buttonsEnabled by buttonsEnabled.collectAsState()
-                val isConnected by voiceApiClient.isConnected.collectAsState()
-                val isSpeakActive by voiceApiClient.isSpeakActive.collectAsState()
-                val status by voiceApiClient.status.collectAsState()
-                val lastTool by voiceApiClient.lastTool.collectAsState()
-                val transcript by voiceApiClient.transcript.collectAsState()
+                val isConnected by voiceSession.isConnected.collectAsState()
+                val isSpeakActive by voiceSession.isSpeakActive.collectAsState()
+                val status by voiceSession.status.collectAsState()
+                val lastTool by voiceSession.lastTool.collectAsState()
+                val transcript by voiceSession.transcript.collectAsState()
 
                 MainScreen(
                     data = MainScreenData(
@@ -93,9 +92,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun collectUiTreeDump() {
-        uiTreeCollectionJob = lifecycleScope.launchWhenStarted {
-            UiTreeRepository.uiTree.collect { uiTree ->
-                Log.d(LOG_TAG, "UI-Tree: $uiTree")
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                UiTreeRepository.uiTree.collect { uiTree ->
+                    Log.d(LOG_TAG, "ui-tree chars=${uiTree.length}")
+                }
             }
         }
     }
@@ -150,17 +151,17 @@ class MainActivity : ComponentActivity() {
 
     private fun onConnectChange(enabled: Boolean) {
         if (enabled) {
-            voiceApiClient.connect()
+            voiceSession.connect()
         } else {
-            voiceApiClient.disconnect()
+            voiceSession.disconnect()
         }
     }
 
     private fun onSpeakChange(enabled: Boolean) {
         if (enabled) {
-            voiceApiClient.startSpeak()
+            voiceSession.startSpeak()
         } else {
-            voiceApiClient.stopSpeak()
+            voiceSession.stopSpeak()
         }
     }
 
@@ -174,12 +175,12 @@ class MainActivity : ComponentActivity() {
                 val bitmap = captureScreen()
                 @SuppressLint("ThreadConstraint")
                 val response = visionApiClient.analyzeImage(bitmap, userPrompt)
-                voiceApiClient.sendToolCallResponse(ToolResult(callId = callId, output = response))
+                voiceSession.sendToolCallResponse(ToolResult(callId = callId, output = response))
             }
             "analyze_ui_with_ui_tree" -> {
                 lifecycleScope.launch {
                     val response = triggerDumpAndWait("nav_host", 5000L)
-                    voiceApiClient.sendToolCallResponse(uiTreeReply(callId, response))
+                    voiceSession.sendToolCallResponse(uiTreeReply(callId, response))
                 }
             }
             "navigate_to_screen" -> {
@@ -190,32 +191,34 @@ class MainActivity : ComponentActivity() {
                 } else {
                     "screen: $destination could not be found."
                 }
-                voiceApiClient.sendToolCallResponse(ToolResult(callId = callId, output = response))
+                voiceSession.sendToolCallResponse(ToolResult(callId = callId, output = response))
             }
             "goto_item" -> {
                 val index = args.getInt("index")
                 val result = gotoItem(index)
                 result.scrollIndex?.let { expandableListViewModel.scrollToAndExpand(it) }
-                voiceApiClient.sendToolCallResponse(ToolResult(callId = callId, output = result.output))
+                voiceSession.sendToolCallResponse(ToolResult(callId = callId, output = result.output))
             }
-            else -> voiceApiClient.sendToolCallResponse(
+            else -> voiceSession.sendToolCallResponse(
                 ToolResult(callId = callId, output = "unknown tool: $name"),
             )
         }
     }
 
     private fun navigateToDestination(destination: String): Boolean {
-        Log.i(LOG_TAG, "navigate to $destination")
-        return when (destination) {
+        val screen = when (destination) {
             "home" -> Screen.Home
             "favorites" -> Screen.Favorites
             "settings" -> Screen.Settings
             "music" -> Screen.Music
             else -> null
-        }?.let { screen ->
-            runOnUiThread { navController.navigate(screen) }
+        }
+        val success = screen?.let {
+            runOnUiThread { navController.navigate(it) }
             true
         } ?: false
+        Log.i(LOG_TAG, "navigate success=$success")
+        return success
     }
 
     private fun captureScreen(): Bitmap {
@@ -227,8 +230,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        voiceSession.detachUi(onToolCall)
         super.onDestroy()
-        voiceApiClient.disconnect()
     }
 
     companion object {
