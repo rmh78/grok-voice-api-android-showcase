@@ -143,28 +143,45 @@ class RealtimeProtocolTest {
     }
 
     @Test
-    fun malformedErrorPayloadIsRejected() {
-        assertThrows(RealtimeProtocolException::class.java) {
-            RealtimeProtocol.parse("""{"type":"error"}""")
-        }
-        assertThrows(RealtimeProtocolException::class.java) {
-            RealtimeProtocol.parse("""{"type":"error","error":"boom"}""")
-        }
-        assertThrows(RealtimeProtocolException::class.java) {
+    fun incompleteErrorPayloadParsesWithoutThrowing() {
+        assertEquals(blankError(), RealtimeProtocol.parse("""{"type":"error"}"""))
+        assertEquals(blankError(), RealtimeProtocol.parse("""{"type":"error","error":"boom"}"""))
+        assertEquals(blankError(), RealtimeProtocol.parse("""{"type":"error","error":[]}"""))
+        assertEquals(blankError(), RealtimeProtocol.parse("""{"type":"error","error":null}"""))
+        assertEquals(
+            ServerEvent.Error(errorType = "timeout", code = "timeout", message = null),
             RealtimeProtocol.parse(
                 """{"type":"error","error":{"type":"timeout","code":"timeout"}}""",
-            )
-        }
-        assertThrows(RealtimeProtocolException::class.java) {
+            ),
+        )
+    }
+
+    @Test
+    fun unexpectedErrorFieldTypesParseAsAbsent() {
+        assertEquals(
+            blankError(),
             RealtimeProtocol.parse(
-                """{"type":"error","error":{"type":"timeout","code":1,"message":"x"}}""",
-            )
-        }
-        assertThrows(RealtimeProtocolException::class.java) {
+                """{"type":"error","error":{"type":1,"code":true,"message":{"text":"x"},"param":["p"],"event_id":{"id":"evt"}}}""",
+            ),
+        )
+        assertEquals(
+            ServerEvent.Error(
+                errorType = "timeout",
+                code = null,
+                message = "x",
+                param = null,
+                causeEventId = null,
+            ),
             RealtimeProtocol.parse(
-                """{"type":"error","error":{"type":"timeout","code":"timeout","message":"x","param":null}}""",
-            )
-        }
+                """{"type":"error","error":{"type":"timeout","code":1,"message":"x","param":null,"event_id":null}}""",
+            ),
+        )
+        assertEquals(
+            ServerEvent.Error(errorType = null, code = null, message = null),
+            RealtimeProtocol.parse(
+                """{"type":"error","error":{"type":null,"code":null,"message":null}}""",
+            ),
+        )
     }
 
     @Test
@@ -277,6 +294,8 @@ class RealtimeProtocolTest {
         )
         assertJsonEquals("""{"type":"response.create"}""", encoded[1])
     }
+
+    private fun blankError() = ServerEvent.Error()
 
     private fun assertJsonEquals(expected: String, actual: String) {
         assertEquals(json.parseToJsonElement(expected), json.parseToJsonElement(actual))

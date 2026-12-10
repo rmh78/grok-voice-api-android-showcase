@@ -102,13 +102,13 @@ internal object RealtimeProtocol {
     }
 
     private fun parseError(obj: JsonObject): ServerEvent.Error {
-        val detail = obj.requireObject("error")
+        val detail = obj["error"] as? JsonObject
         return ServerEvent.Error(
-            errorType = detail.requireString("type"),
-            code = detail.requireString("code"),
-            message = detail.requireString("message"),
-            param = detail.optionalString("param"),
-            causeEventId = detail.optionalString("event_id"),
+            errorType = detail?.lenientString("type"),
+            code = detail?.lenientString("code"),
+            message = detail?.lenientString("message"),
+            param = detail?.lenientString("param"),
+            causeEventId = detail?.lenientString("event_id"),
         )
     }
 
@@ -197,15 +197,7 @@ private fun JsonObject.requireString(key: String): String {
     return value.content
 }
 
-private fun JsonObject.optionalString(key: String): String? {
-    val value = this[key] ?: return null
-    if (value !is JsonPrimitive || !value.isString) {
-        throw RealtimeProtocolException("$key is not a string")
-    }
-    return value.content
-}
-
-private fun JsonObject.requireObject(key: String): JsonObject {
-    val value = this[key] ?: throw RealtimeProtocolException("missing $key")
-    return value as? JsonObject ?: throw RealtimeProtocolException("$key is not an object")
+private fun JsonObject.lenientString(key: String): String? {
+    val value = this[key] as? JsonPrimitive ?: return null
+    return if (value.isString) value.content else null
 }

@@ -97,7 +97,7 @@ class VoiceApiClient(
                     }
                     is ServerEvent.Error -> {
                         Log.e(LOG_TAG, "${event.type}: ${event.errorType} ${event.code}: ${event.message}")
-                        _status.value = event.message
+                        event.message?.let { _status.value = it }
                     }
                     is ServerEvent.Unknown -> {
                         Log.i(LOG_TAG, "${event.type}: $text")

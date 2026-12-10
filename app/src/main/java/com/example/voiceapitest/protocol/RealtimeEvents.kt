@@ -50,9 +50,9 @@ internal sealed interface ServerEvent {
     }
 
     data class Error(
-        val errorType: String,
-        val code: String,
-        val message: String,
+        val errorType: String? = null,
+        val code: String? = null,
+        val message: String? = null,
         val param: String? = null,
         val causeEventId: String? = null,
     ) : ServerEvent {
