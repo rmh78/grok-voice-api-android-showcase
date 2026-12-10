@@ -107,7 +107,12 @@ class VoiceApiClient(
                         Log.i(LOG_TAG, "${event.type}: $text")
                         _lastTool.value = event.name
                         toolCallBatch.onFunctionCall(event.callId)
-                        handleToolCall(event.name, JSONObject(event.argumentsJson), event.callId)
+                        try {
+                            handleToolCall(event.name, JSONObject(event.argumentsJson), event.callId)
+                        } catch (error: Exception) {
+                            Log.e(LOG_TAG, "tool call ${event.callId} failed", error)
+                            toolCallBatch.onOutput(event.callId, "tool failed: ${error.message}")
+                        }
                     }
                     is ServerEvent.Error -> {
                         Log.e(LOG_TAG, "${event.type}: ${event.errorType} ${event.code}: ${event.message}")

@@ -196,10 +196,11 @@ class MainActivity : ComponentActivity() {
                 val index = args.getInt("index")
                 val result = gotoItem(index)
                 result.scrollIndex?.let { expandableListViewModel.scrollToAndExpand(it) }
-                result.output?.let { output ->
-                    voiceApiClient.sendToolCallResponse(ToolResult(callId = callId, output = output))
-                }
+                voiceApiClient.sendToolCallResponse(ToolResult(callId = callId, output = result.output))
             }
+            else -> voiceApiClient.sendToolCallResponse(
+                ToolResult(callId = callId, output = "unknown tool: $name"),
+            )
         }
     }
 
