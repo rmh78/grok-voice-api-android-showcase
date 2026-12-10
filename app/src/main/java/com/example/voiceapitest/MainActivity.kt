@@ -21,15 +21,12 @@ import androidx.core.graphics.createBitmap
 import androidx.lifecycle.lifecycleScope
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.rememberNavController
+import com.example.voiceapitest.protocol.ToolResult
 import com.example.voiceapitest.ui.theme.AppTheme
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
@@ -146,12 +143,8 @@ class MainActivity : ComponentActivity() {
     }
 
     suspend fun triggerDumpAndWait(dumpId: String? = null, timeoutMs: Long = 5000L): String? {
-        triggerDump(dumpId)
-
-        return withContext(Dispatchers.IO) {
-            withTimeoutOrNull(timeoutMs) {
-                UiTreeRepository.uiTree.first()
-            }
+        return awaitNextEmission(UiTreeRepository.uiTree, timeoutMs) {
+            triggerDump(dumpId)
         }
     }
 
@@ -181,16 +174,12 @@ class MainActivity : ComponentActivity() {
                 val bitmap = captureScreen()
                 @SuppressLint("ThreadConstraint")
                 val response = visionApiClient.analyzeImage(bitmap, userPrompt)
-                voiceApiClient.sendToolCallResponse(response, callId)
+                voiceApiClient.sendToolCallResponse(ToolResult(callId = callId, output = response))
             }
             "analyze_ui_with_ui_tree" -> {
                 lifecycleScope.launch {
                     val response = triggerDumpAndWait("nav_host", 5000L)
-                    if (response != null) {
-                        voiceApiClient.sendToolCallResponse(response, callId)
-                    } else {
-                        voiceApiClient.sendToolCallResponse(callId, "no ui tree received")
-                    }
+                    voiceApiClient.sendToolCallResponse(uiTreeReply(callId, response))
                 }
             }
             "navigate_to_screen" -> {
@@ -201,16 +190,17 @@ class MainActivity : ComponentActivity() {
                 } else {
                     "screen: $destination could not be found."
                 }
-                voiceApiClient.sendToolCallResponse(response, callId)
+                voiceApiClient.sendToolCallResponse(ToolResult(callId = callId, output = response))
             }
             "goto_item" -> {
-                var index = args.getInt("index")
-                if (index in 1..20) {
-                    index -= 1
-                    expandableListViewModel.scrollToAndExpand(index)
-                    voiceApiClient.sendToolCallResponse("scrolled to item with index: $index", callId)
-                }
+                val index = args.getInt("index")
+                val result = gotoItem(index)
+                result.scrollIndex?.let { expandableListViewModel.scrollToAndExpand(it) }
+                voiceApiClient.sendToolCallResponse(ToolResult(callId = callId, output = result.output))
             }
+            else -> voiceApiClient.sendToolCallResponse(
+                ToolResult(callId = callId, output = "unknown tool: $name"),
+            )
         }
     }
 

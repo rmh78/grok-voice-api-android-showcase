@@ -1,10 +1,14 @@
 package com.example.voiceapitest
 
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import com.example.voiceapitest.AudioStreamManager.Companion.SAMPLE_RATE
 import com.example.voiceapitest.protocol.ClientEvent
 import com.example.voiceapitest.protocol.RealtimeProtocol
 import com.example.voiceapitest.protocol.ServerEvent
+import com.example.voiceapitest.protocol.ToolCallBatch
+import com.example.voiceapitest.protocol.ToolResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import okhttp3.OkHttpClient
@@ -21,6 +25,26 @@ class VoiceApiClient(
     private val audioManager = AudioStreamManager()
 
     private var webSocket: WebSocket? = null
+
+    private val fallbackHandler = Handler(Looper.getMainLooper())
+
+    private val toolCallBatch = ToolCallBatch(
+        schedule = { delayMs, action ->
+            val runnable = Runnable(action)
+            fallbackHandler.postDelayed(runnable, delayMs)
+            val cancel: () -> Unit = { fallbackHandler.removeCallbacks(runnable) }
+            cancel
+        },
+    ) { events ->
+        webSocket?.apply {
+            for (event in events) {
+                if (event is ClientEvent.FunctionCallOutput) {
+                    Log.i(LOG_TAG, "Tool call result: ${event.output}")
+                }
+                send(RealtimeProtocol.encode(event))
+            }
+        }
+    }
 
     private val _isConnected = MutableStateFlow(false)
     val isConnected: StateFlow<Boolean> = _isConnected
@@ -93,7 +117,13 @@ class VoiceApiClient(
                     is ServerEvent.ResponseFunctionCallArgumentsDone -> {
                         Log.i(LOG_TAG, "${event.type}: $text")
                         _lastTool.value = event.name
-                        handleToolCall(event.name, JSONObject(event.argumentsJson), event.callId)
+                        toolCallBatch.onFunctionCall(event.callId)
+                        try {
+                            handleToolCall(event.name, JSONObject(event.argumentsJson), event.callId)
+                        } catch (error: Exception) {
+                            Log.e(LOG_TAG, "tool call ${event.callId} failed", error)
+                            toolCallBatch.onOutput(event.callId, "tool failed: ${error.message}")
+                        }
                     }
                     is ServerEvent.Error -> {
                         Log.e(LOG_TAG, "${event.type}: ${event.errorType} ${event.code}: ${event.message}")
@@ -101,6 +131,9 @@ class VoiceApiClient(
                     }
                     is ServerEvent.Unknown -> {
                         Log.i(LOG_TAG, "${event.type}: $text")
+                        if (event.type == "response.done") {
+                            toolCallBatch.onResponseDone()
+                        }
                     }
                 }
             }
@@ -113,17 +146,13 @@ class VoiceApiClient(
         })
     }
 
-    fun sendToolCallResponse(responseText: String, callId: String) {
-        webSocket?.apply {
-            Log.i(LOG_TAG, "Tool call result: $responseText")
-            for (event in RealtimeProtocol.toolResultMessages(callId, responseText)) {
-                send(RealtimeProtocol.encode(event))
-            }
-        }
+    internal fun sendToolCallResponse(result: ToolResult) {
+        toolCallBatch.onOutput(result.callId, result.output)
     }
 
     fun disconnect() {
         Log.i(LOG_TAG, "disconnect")
+        toolCallBatch.reset()
         audioManager.stopCapture()
         audioManager.stopPlayback()
         webSocket?.close(1000, "Voice Agent deactivated")

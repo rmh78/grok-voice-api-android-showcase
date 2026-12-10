@@ -275,7 +275,9 @@ class RealtimeProtocolTest {
     @Test
     fun toolResultMessagesAreFunctionOutputThenResponseCreate() {
         val output = "line\n\"quoted\" \\ slash/end"
-        val encoded = RealtimeProtocol.toolResultMessages("call_1", output).map {
+        val encoded = RealtimeProtocol.toolResultMessages(
+            listOf(ToolResult(callId = "call_1", output = output)),
+        ).map {
             RealtimeProtocol.encode(it)
         }
         assertEquals(2, encoded.size)
@@ -293,6 +295,37 @@ class RealtimeProtocolTest {
             encoded[0],
         )
         assertJsonEquals("""{"type":"response.create"}""", encoded[1])
+    }
+
+    @Test
+    fun toolResultMessagesPutOneResponseCreateAfterEveryOutput() {
+        val encoded = RealtimeProtocol.toolResultMessages(
+            listOf(
+                ToolResult(callId = "c1", output = "one"),
+                ToolResult(callId = "c2", output = "two"),
+            ),
+        ).map { RealtimeProtocol.encode(it) }
+        assertEquals(3, encoded.size)
+        assertJsonEquals(
+            """
+            {
+              "type": "conversation.item.create",
+              "item": { "type": "function_call_output", "call_id": "c1", "output": "one" }
+            }
+            """.trimIndent(),
+            encoded[0],
+        )
+        assertJsonEquals(
+            """
+            {
+              "type": "conversation.item.create",
+              "item": { "type": "function_call_output", "call_id": "c2", "output": "two" }
+            }
+            """.trimIndent(),
+            encoded[1],
+        )
+        assertJsonEquals("""{"type":"response.create"}""", encoded[2])
+        assertEquals(emptyList<ClientEvent>(), RealtimeProtocol.toolResultMessages(emptyList()))
     }
 
     private fun blankError() = ServerEvent.Error()

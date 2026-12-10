@@ -76,10 +76,14 @@ internal object RealtimeProtocol {
         return json.encodeToString(JsonElement.serializer(), element)
     }
 
-    fun toolResultMessages(callId: String, output: String): List<ClientEvent> = listOf(
-        ClientEvent.FunctionCallOutput(callId = callId, output = output),
-        ClientEvent.ResponseCreate,
-    )
+    fun toolResultMessages(results: List<ToolResult>): List<ClientEvent> = buildList {
+        for (result in results) {
+            add(ClientEvent.FunctionCallOutput(callId = result.callId, output = result.output))
+        }
+        if (results.isNotEmpty()) {
+            add(ClientEvent.ResponseCreate)
+        }
+    }
 
     private fun sessionUpdate(sampleRate: Int): JsonObject = buildJsonObject {
         put("type", "session.update")
