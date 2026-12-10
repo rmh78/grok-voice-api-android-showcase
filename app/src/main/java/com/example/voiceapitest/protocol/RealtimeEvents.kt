@@ -80,6 +80,11 @@ internal sealed interface ServerEvent {
     ) : ServerEvent
 }
 
+internal data class ToolResult(
+    val callId: String,
+    val output: String,
+)
+
 internal sealed interface ClientEvent {
     data class SessionUpdate(
         val sampleRate: Int,
