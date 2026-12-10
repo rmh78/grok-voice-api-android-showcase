@@ -13,7 +13,7 @@ import kotlinx.serialization.json.put
 internal object RealtimeProtocol {
     private val json = Json
 
-    private const val VOICE = "Eve"
+    private const val VOICE = "eve"
     private const val INSTRUCTIONS =
         "You are a voice assistance inside the car. Answer short and precise. Don't ask additional questions! Use tools for navigate to screens inside the app."
     private const val SERVER_VAD = "server_vad"
@@ -34,10 +34,13 @@ internal object RealtimeProtocol {
             ServerEvent.SpeechStopped.type -> ServerEvent.SpeechStopped
             ServerEvent.InputAudioBufferCommitted.type -> ServerEvent.InputAudioBufferCommitted
             ServerEvent.ConversationItemCreated.type -> ServerEvent.ConversationItemCreated
-            ServerEvent.ResponseAudioDelta.TYPE ->
+            ServerEvent.ResponseAudioDelta.TYPE,
+            ServerEvent.ResponseAudioDelta.LEGACY_TYPE ->
                 ServerEvent.ResponseAudioDelta(obj.requireString("delta"))
-            ServerEvent.ResponseAudioTranscriptDelta.TYPE ->
+            ServerEvent.ResponseAudioTranscriptDelta.TYPE,
+            ServerEvent.ResponseAudioTranscriptDelta.LEGACY_TYPE ->
                 ServerEvent.ResponseAudioTranscriptDelta(obj.requireString("delta"))
+            ServerEvent.Error.TYPE -> parseError(obj)
             ServerEvent.ResponseFunctionCallArgumentsDone.TYPE ->
                 ServerEvent.ResponseFunctionCallArgumentsDone(
                     name = obj.requireString("name"),
@@ -95,6 +98,17 @@ internal object RealtimeProtocol {
                 )
                 put("tools", tools())
             },
+        )
+    }
+
+    private fun parseError(obj: JsonObject): ServerEvent.Error {
+        val detail = obj["error"] as? JsonObject
+        return ServerEvent.Error(
+            errorType = detail?.lenientString("type"),
+            code = detail?.lenientString("code"),
+            message = detail?.lenientString("message"),
+            param = detail?.lenientString("param"),
+            causeEventId = detail?.lenientString("event_id"),
         )
     }
 
@@ -181,4 +195,9 @@ private fun JsonObject.requireString(key: String): String {
         throw RealtimeProtocolException("$key is not a string")
     }
     return value.content
+}
+
+private fun JsonObject.lenientString(key: String): String? {
+    val value = this[key] as? JsonPrimitive ?: return null
+    return if (value.isString) value.content else null
 }

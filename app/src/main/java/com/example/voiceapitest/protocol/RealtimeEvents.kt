@@ -33,7 +33,8 @@ internal sealed interface ServerEvent {
         override val type: String get() = TYPE
 
         companion object {
-            const val TYPE = "response.audio.delta"
+            const val TYPE = "response.output_audio.delta"
+            const val LEGACY_TYPE = "response.audio.delta"
         }
     }
 
@@ -43,7 +44,22 @@ internal sealed interface ServerEvent {
         override val type: String get() = TYPE
 
         companion object {
-            const val TYPE = "response.audio_transcript.delta"
+            const val TYPE = "response.output_audio_transcript.delta"
+            const val LEGACY_TYPE = "response.audio_transcript.delta"
+        }
+    }
+
+    data class Error(
+        val errorType: String? = null,
+        val code: String? = null,
+        val message: String? = null,
+        val param: String? = null,
+        val causeEventId: String? = null,
+    ) : ServerEvent {
+        override val type: String get() = TYPE
+
+        companion object {
+            const val TYPE = "error"
         }
     }
 

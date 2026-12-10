@@ -24,7 +24,7 @@ class RealtimeProtocolTest {
     fun sessionUpdatedIgnoresExtraFields() {
         assertEquals(
             ServerEvent.SessionUpdated,
-            RealtimeProtocol.parse("""{"type":"session.updated","session":{"voice":"Eve"}}"""),
+            RealtimeProtocol.parse("""{"type":"session.updated","session":{"voice":"eve"}}"""),
         )
     }
 
@@ -75,11 +75,113 @@ class RealtimeProtocolTest {
     }
 
     @Test
+    fun responseOutputAudioDeltaReturnsTheDeltaString() {
+        val event = RealtimeProtocol.parse(
+            """{"type":"response.output_audio.delta","delta":"YQ==","event_id":"e1"}""",
+        )
+        assertEquals(ServerEvent.ResponseAudioDelta("YQ=="), event)
+    }
+
+    @Test
     fun responseAudioTranscriptDeltaReturnsTheDeltaString() {
         val event = RealtimeProtocol.parse(
             """{"type":"response.audio_transcript.delta","delta":"Say \"hi\""}""",
         )
         assertEquals(ServerEvent.ResponseAudioTranscriptDelta("Say \"hi\""), event)
+    }
+
+    @Test
+    fun responseOutputAudioTranscriptDeltaReturnsTheDeltaString() {
+        val event = RealtimeProtocol.parse(
+            """{"type":"response.output_audio_transcript.delta","delta":"Say \"hi\""}""",
+        )
+        assertEquals(ServerEvent.ResponseAudioTranscriptDelta("Say \"hi\""), event)
+    }
+
+    @Test
+    fun errorEventKeepsTheDocumentedFields() {
+        val event = RealtimeProtocol.parse(
+            """
+            {
+              "event_id": "event_err01",
+              "type": "error",
+              "error": {
+                "type": "invalid_request_error",
+                "code": "invalid_audio_format",
+                "message": "Audio format not supported.",
+                "param": "session.audio.output.format.type",
+                "event_id": "evt_client_1"
+              }
+            }
+            """.trimIndent(),
+        )
+        assertEquals(
+            ServerEvent.Error(
+                errorType = "invalid_request_error",
+                code = "invalid_audio_format",
+                message = "Audio format not supported.",
+                param = "session.audio.output.format.type",
+                causeEventId = "evt_client_1",
+            ),
+            event,
+        )
+    }
+
+    @Test
+    fun errorEventAllowsOmittedOptionalFields() {
+        val event = RealtimeProtocol.parse(
+            """{"type":"error","error":{"type":"timeout","code":"timeout","message":"Session timed out"}}""",
+        )
+        assertEquals(
+            ServerEvent.Error(
+                errorType = "timeout",
+                code = "timeout",
+                message = "Session timed out",
+            ),
+            event,
+        )
+    }
+
+    @Test
+    fun incompleteErrorPayloadParsesWithoutThrowing() {
+        assertEquals(blankError(), RealtimeProtocol.parse("""{"type":"error"}"""))
+        assertEquals(blankError(), RealtimeProtocol.parse("""{"type":"error","error":"boom"}"""))
+        assertEquals(blankError(), RealtimeProtocol.parse("""{"type":"error","error":[]}"""))
+        assertEquals(blankError(), RealtimeProtocol.parse("""{"type":"error","error":null}"""))
+        assertEquals(
+            ServerEvent.Error(errorType = "timeout", code = "timeout", message = null),
+            RealtimeProtocol.parse(
+                """{"type":"error","error":{"type":"timeout","code":"timeout"}}""",
+            ),
+        )
+    }
+
+    @Test
+    fun unexpectedErrorFieldTypesParseAsAbsent() {
+        assertEquals(
+            blankError(),
+            RealtimeProtocol.parse(
+                """{"type":"error","error":{"type":1,"code":true,"message":{"text":"x"},"param":["p"],"event_id":{"id":"evt"}}}""",
+            ),
+        )
+        assertEquals(
+            ServerEvent.Error(
+                errorType = "timeout",
+                code = null,
+                message = "x",
+                param = null,
+                causeEventId = null,
+            ),
+            RealtimeProtocol.parse(
+                """{"type":"error","error":{"type":"timeout","code":1,"message":"x","param":null,"event_id":null}}""",
+            ),
+        )
+        assertEquals(
+            ServerEvent.Error(errorType = null, code = null, message = null),
+            RealtimeProtocol.parse(
+                """{"type":"error","error":{"type":null,"code":null,"message":null}}""",
+            ),
+        )
     }
 
     @Test
@@ -137,6 +239,12 @@ class RealtimeProtocolTest {
             RealtimeProtocol.parse("""{"type":"response.audio.delta","delta":12}""")
         }
         assertThrows(RealtimeProtocolException::class.java) {
+            RealtimeProtocol.parse("""{"type":"response.output_audio.delta"}""")
+        }
+        assertThrows(RealtimeProtocolException::class.java) {
+            RealtimeProtocol.parse("""{"type":"response.output_audio_transcript.delta","delta":1}""")
+        }
+        assertThrows(RealtimeProtocolException::class.java) {
             RealtimeProtocol.parse(
                 """{"type":"response.function_call_arguments.done","name":"goto_item","arguments":{"index":1},"call_id":"c"}""",
             )
@@ -187,6 +295,8 @@ class RealtimeProtocolTest {
         assertJsonEquals("""{"type":"response.create"}""", encoded[1])
     }
 
+    private fun blankError() = ServerEvent.Error()
+
     private fun assertJsonEquals(expected: String, actual: String) {
         assertEquals(json.parseToJsonElement(expected), json.parseToJsonElement(actual))
     }
@@ -195,7 +305,7 @@ class RealtimeProtocolTest {
         {
           "type": "session.update",
           "session": {
-            "voice": "Eve",
+            "voice": "eve",
             "instructions": "You are a voice assistance inside the car. Answer short and precise. Don't ask additional questions! Use tools for navigate to screens inside the app.",
             "turn_detection": { "type": "server_vad" },
             "audio": {
