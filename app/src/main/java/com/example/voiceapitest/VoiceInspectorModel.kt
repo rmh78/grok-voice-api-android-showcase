@@ -1,0 +1,74 @@
+package com.example.voiceapitest
+
+import kotlin.math.ceil
+
+internal enum class InspectorLiveState(val label: String) {
+    Listening("Listening"),
+    Muted("Muted"),
+    Disconnected("Disconnected"),
+}
+
+internal enum class TranscriptRole {
+    You,
+    Grok,
+}
+
+internal data class InspectorStatusLine(
+    val message: String,
+    val sessionBadge: String?,
+)
+
+internal const val InspectorMeterBarCount = 18
+
+private val StatusSessionSuffix = Regex(" \u00B7 session ([a-z0-9]{4,64})$")
+private val ErrorSessionSuffix = Regex(" \\(voice session ([a-z0-9]{4,64})\\)$")
+
+internal fun inspectorLiveState(isConnected: Boolean, isSpeakActive: Boolean): InspectorLiveState {
+    return when {
+        !isConnected -> InspectorLiveState.Disconnected
+        isSpeakActive -> InspectorLiveState.Listening
+        else -> InspectorLiveState.Muted
+    }
+}
+
+internal fun activeMeterBars(level: Float, barCount: Int): Int {
+    if (barCount <= 0) return 0
+    val span = meterSpan(level, barCount)
+    return ceil(span.toDouble()).toInt().coerceIn(0, barCount)
+}
+
+internal fun meterBarFill(level: Float, index: Int, barCount: Int): Float {
+    if (barCount <= 0 || index !in 0 until barCount) return 0f
+    return (meterSpan(level, barCount) - index).coerceIn(0f, 1f)
+}
+
+internal fun inspectorStatusLine(status: String): InspectorStatusLine {
+    ErrorSessionSuffix.find(status)?.let { match ->
+        return statusLine(status, match)
+    }
+    StatusSessionSuffix.find(status)?.let { match ->
+        return statusLine(status, match)
+    }
+    return InspectorStatusLine(message = status, sessionBadge = null)
+}
+
+internal fun transcriptHint(role: TranscriptRole, live: InspectorLiveState): String {
+    if (role == TranscriptRole.Grok) return "Replies show up here"
+    return when (live) {
+        InspectorLiveState.Listening -> "Say something to navigate or analyze the screen\u2026"
+        InspectorLiveState.Muted -> "Speak is muted"
+        InspectorLiveState.Disconnected -> "Connect to start a session"
+    }
+}
+
+private fun meterSpan(level: Float, barCount: Int): Float {
+    if (barCount <= 0 || level.isNaN()) return 0f
+    return level.coerceIn(0f, 1f) * barCount.toFloat()
+}
+
+private fun statusLine(status: String, match: MatchResult): InspectorStatusLine {
+    return InspectorStatusLine(
+        message = status.removeRange(match.range).trimEnd(),
+        sessionBadge = "session ${match.groupValues[1]}",
+    )
+}
