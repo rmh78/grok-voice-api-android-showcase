@@ -40,6 +40,9 @@ class VoiceApiClient internal constructor(
         audioManager.onPlaybackIdle = { audioFocus.onSignal(AudioFocusSignal.PlaybackEnded) }
     }
 
+    private val sessionLock = Any()
+
+    @Volatile
     private var webSocket: WebSocket? = null
 
     private val fallbackHandler by lazy { Handler(Looper.getMainLooper()) }
@@ -97,8 +100,6 @@ class VoiceApiClient internal constructor(
     }
 
     private fun openSocket(authorizationHeader: String) {
-        audioFocus.onSignal(AudioFocusSignal.SessionStarted)
-
         val client = OkHttpClient.Builder()
             .webSocketCloseTimeout(60, TimeUnit.SECONDS)
             .build()
@@ -108,20 +109,49 @@ class VoiceApiClient internal constructor(
             .addHeader("OpenAI-Beta", "realtime=v1")
             .build()
 
-        webSocket = client.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                Log.i(LOG_TAG, "onOpen code=${response.code}")
-            }
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                onServerEvent(RealtimeProtocol.parse(text), text.length, webSocket)
-            }
+        adopt(client.newWebSocket(request, socketListener()))
+    }
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                Log.e(LOG_TAG, "onFailure type=${t.javaClass.simpleName} messageChars=${t.message?.length ?: 0}")
-                stopSpeak()
-                disconnect()
-            }
-        })
+    internal fun bindSocket(socket: WebSocket) {
+        adopt(socket)
+    }
+
+    internal fun socketListener(): WebSocketListener = object : WebSocketListener() {
+        override fun onOpen(webSocket: WebSocket, response: Response) {
+            Log.i(LOG_TAG, "onOpen code=${response.code}")
+        }
+
+        override fun onMessage(webSocket: WebSocket, text: String) {
+            if (!isCurrent(webSocket)) return
+            onServerEvent(RealtimeProtocol.parse(text), text.length, webSocket)
+        }
+
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            webSocket.close(code, reason)
+        }
+
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            onSocketClosed(webSocket, code, reason)
+        }
+
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            onSocketFailed(webSocket, t)
+        }
+    }
+
+    internal fun onSocketClosed(socket: WebSocket, code: Int, reason: String) {
+        if (!claim(socket)) return
+        Log.i(LOG_TAG, "onClosed code=$code reasonChars=${reason.length}")
+        releaseSession(close = null)
+    }
+
+    internal fun onSocketFailed(socket: WebSocket, error: Throwable) {
+        if (!claim(socket)) return
+        Log.e(
+            LOG_TAG,
+            "onFailure type=${error.javaClass.simpleName} messageChars=${error.message?.length ?: 0}",
+        )
+        releaseSession(close = socket)
     }
 
     internal fun onServerEvent(
@@ -129,6 +159,7 @@ class VoiceApiClient internal constructor(
         messageChars: Int = 0,
         socket: WebSocket? = null,
     ) {
+        if (socket != null && !isCurrent(socket)) return
         when (event) {
             ServerEvent.ConversationCreated -> {
                 logEvent(event.type, messageChars)
@@ -191,6 +222,13 @@ class VoiceApiClient internal constructor(
                 )
                 event.message?.let { _status.value = it }
             }
+            is ServerEvent.Ping -> {
+                logEvent(event.type, messageChars)
+                val target = socket ?: webSocket
+                if (target != null && isCurrent(target)) {
+                    target.send(RealtimeProtocol.pong(event.timestamp))
+                }
+            }
             is ServerEvent.Unknown -> {
                 logEvent(event.type, messageChars)
                 if (event.type == "response.done") {
@@ -216,14 +254,43 @@ class VoiceApiClient internal constructor(
 
     fun disconnect() {
         Log.i(LOG_TAG, "disconnect")
+        releaseSession(takeSocket())
+    }
+
+    private fun adopt(socket: WebSocket) {
+        audioFocus.onSignal(AudioFocusSignal.SessionStarted)
+        synchronized(sessionLock) { webSocket = socket }
+    }
+
+    private fun isCurrent(socket: WebSocket): Boolean = synchronized(sessionLock) {
+        webSocket === socket
+    }
+
+    private fun claim(socket: WebSocket): Boolean = synchronized(sessionLock) {
+        if (webSocket !== socket) {
+            false
+        } else {
+            webSocket = null
+            true
+        }
+    }
+
+    private fun takeSocket(): WebSocket? = synchronized(sessionLock) {
+        val current = webSocket
+        webSocket = null
+        current
+    }
+
+    private fun releaseSession(close: WebSocket?) {
         credentialConnect.disconnect()
         toolCallBatch.reset()
         audioManager.stopCapture()
         audioManager.stopPlayback()
         audioFocus.onSignal(AudioFocusSignal.SessionEnded)
-        webSocket?.close(1000, "Voice Agent deactivated")
-        webSocket = null
+        close?.close(1000, "Voice Agent deactivated")
         _isConnected.value = false
+        _isSpeakActive.value = false
+        _status.value = "Disconnected"
     }
 
     fun startSpeak() {

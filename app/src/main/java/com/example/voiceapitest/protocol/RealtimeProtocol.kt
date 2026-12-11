@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 
 internal object RealtimeProtocol {
@@ -48,6 +49,7 @@ internal object RealtimeProtocol {
                     argumentsJson = obj.requireString("arguments"),
                     callId = obj.requireString("call_id"),
                 )
+            ServerEvent.Ping.TYPE -> ServerEvent.Ping(obj.optionalLong("timestamp"))
             else -> ServerEvent.Unknown(type)
         }
     }
@@ -72,6 +74,16 @@ internal object RealtimeProtocol {
             }
             ClientEvent.ResponseCreate -> buildJsonObject {
                 put("type", "response.create")
+            }
+        }
+        return json.encodeToString(JsonElement.serializer(), element)
+    }
+
+    fun pong(timestamp: Long?): String {
+        val element = buildJsonObject {
+            put("type", "pong")
+            if (timestamp != null) {
+                put("ping_timestamp", timestamp)
             }
         }
         return json.encodeToString(JsonElement.serializer(), element)
@@ -205,4 +217,10 @@ private fun JsonObject.requireString(key: String): String {
 private fun JsonObject.lenientString(key: String): String? {
     val value = this[key] as? JsonPrimitive ?: return null
     return if (value.isString) value.content else null
+}
+
+private fun JsonObject.optionalLong(key: String): Long? {
+    val value = this[key] as? JsonPrimitive ?: return null
+    if (value.isString) return null
+    return value.longOrNull
 }
