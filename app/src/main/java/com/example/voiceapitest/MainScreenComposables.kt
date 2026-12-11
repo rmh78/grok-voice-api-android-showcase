@@ -77,7 +77,7 @@ fun MainScreen(
                 actions = {
                     Text("Connect", Modifier.padding(horizontal = 10.dp))
                     Switch(
-                        enabled = data.buttonsEnabled,
+                        enabled = true,
                         checked = data.isConnected,
                         onCheckedChange = { enabled ->
                             onConnectChange(enabled)
@@ -85,7 +85,7 @@ fun MainScreen(
                     )
                     Text("Speak", Modifier.padding(horizontal = 10.dp))
                     Switch(
-                        enabled = data.buttonsEnabled && data.isConnected,
+                        enabled = data.isConnected,
                         checked = data.isSpeakActive,
                         onCheckedChange = { enabled ->
                             onSpeakChange(enabled)

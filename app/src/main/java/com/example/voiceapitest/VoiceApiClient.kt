@@ -79,6 +79,14 @@ class VoiceApiClient internal constructor(
     private val _isSpeakActive = MutableStateFlow(false)
     val isSpeakActive: StateFlow<Boolean> = _isSpeakActive
 
+    private enum class MicIntent {
+        Listen,
+        Muted,
+    }
+
+    @Volatile
+    private var micIntent = MicIntent.Listen
+
     private val _status = MutableStateFlow("")
     val status: StateFlow<String> = _status
 
@@ -106,6 +114,7 @@ class VoiceApiClient internal constructor(
     )
 
     fun connect() {
+        micIntent = MicIntent.Listen
         Log.i(LOG_TAG, "connect")
         voiceLog.start(SAMPLE_RATE)
         credentialConnect.connect()
@@ -229,6 +238,7 @@ class VoiceApiClient internal constructor(
                 logEvent(event.type, messageChars)
                 _isConnected.value = true
                 publishStatus("Connected")
+                ensureListening()
             }
             ServerEvent.SpeechStarted -> {
                 logEvent(event.type, messageChars)
@@ -411,13 +421,38 @@ class VoiceApiClient internal constructor(
     }
 
     fun startSpeak() {
+        micIntent = MicIntent.Listen
+        if (_isSpeakActive.value) return
+        openMicrophone()
+    }
+
+    fun stopSpeak() {
+        micIntent = MicIntent.Muted
+        audioManager.stopCapture()
+        _isSpeakActive.value = false
+        publishStatus("Finished conversation")
+        audioFocus.onSignal(AudioFocusSignal.CaptureEnded)
+    }
+
+    private fun ensureListening() {
+        if (micIntent != MicIntent.Listen || _isSpeakActive.value) return
+        openMicrophone()
+    }
+
+    private fun openMicrophone() {
         val sampleRate = audioManager.startCapture { base64Audio ->
             webSocket?.let { socket ->
                 sendClient(socket, ClientEvent.InputAudioBufferAppend(base64Audio))
             }
         }
+        if (micIntent != MicIntent.Listen) {
+            audioManager.stopCapture()
+            _isSpeakActive.value = false
+            return
+        }
         if (sampleRate == 0) {
             publishError("Microphone permission is missing")
+            _isSpeakActive.value = false
             return
         }
         audioFocus.onSignal(AudioFocusSignal.CaptureStarted)
@@ -426,13 +461,6 @@ class VoiceApiClient internal constructor(
         _lastTool.value = ""
         _transcript.value = ""
         _userTranscript.value = ""
-    }
-
-    fun stopSpeak() {
-        audioManager.stopCapture()
-        _isSpeakActive.value = false
-        publishStatus("Finished conversation")
-        audioFocus.onSignal(AudioFocusSignal.CaptureEnded)
     }
 
     private fun configureSession(ws: WebSocket) {
