@@ -1,13 +1,17 @@
 package com.example.voiceapitest
 
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import java.util.concurrent.Executors
 
 class RealtimeCredentialsTest {
     @Test
-    fun providerTokenWinsOverDebugKey() {
+    fun providerTokenWinsOverDebugKey() = runBlocking {
         val resolution = RealtimeCredentials.resolve(
             debugApiKey = "debug-key",
             provider = BearerTokenProvider { " ephemeral-token " },
@@ -19,7 +23,7 @@ class RealtimeCredentialsTest {
     }
 
     @Test
-    fun blankProviderFallsBackToDebugKey() {
+    fun blankProviderFallsBackToDebugKey() = runBlocking {
         val resolution = RealtimeCredentials.resolve(
             debugApiKey = "debug-key",
             provider = BearerTokenProvider { "   " },
@@ -31,7 +35,7 @@ class RealtimeCredentialsTest {
     }
 
     @Test
-    fun nullProviderFallsBackToDebugKey() {
+    fun nullProviderFallsBackToDebugKey() = runBlocking {
         val resolution = RealtimeCredentials.resolve(
             debugApiKey = "debug-key",
             provider = null,
@@ -43,7 +47,19 @@ class RealtimeCredentialsTest {
     }
 
     @Test
-    fun trimmedDebugKeyIsUsedWhenProviderIsBlank() {
+    fun nullTokenFallsBackToDebugKey() = runBlocking {
+        val resolution = RealtimeCredentials.resolve(
+            debugApiKey = "debug-key",
+            provider = BearerTokenProvider { null },
+        )
+        assertEquals(
+            RealtimeCredentials.Resolution.Ready("Bearer debug-key"),
+            resolution,
+        )
+    }
+
+    @Test
+    fun trimmedDebugKeyIsUsedWhenProviderIsBlank() = runBlocking {
         val resolution = RealtimeCredentials.resolve(
             debugApiKey = "  debug-key  ",
             provider = BearerTokenProvider { "" },
@@ -55,7 +71,7 @@ class RealtimeCredentialsTest {
     }
 
     @Test
-    fun nullProviderAndBlankKeyAreMissing() {
+    fun nullProviderAndBlankKeyAreMissing() = runBlocking {
         val resolution = RealtimeCredentials.resolve(
             debugApiKey = "",
             provider = null,
@@ -64,7 +80,7 @@ class RealtimeCredentialsTest {
     }
 
     @Test
-    fun bothMissing() {
+    fun bothMissing() = runBlocking {
         val resolution = RealtimeCredentials.resolve(
             debugApiKey = "   ",
             provider = BearerTokenProvider { null },
@@ -72,10 +88,39 @@ class RealtimeCredentialsTest {
         val missing = resolution as RealtimeCredentials.Resolution.Missing
         assertTrue(missing.status.isNotBlank())
         assertFalse(missing.status.contains("Bearer"))
-        assertEquals(
-            "No xAI credentials configured. Set XAI_API_KEY in local.properties for a debug build, " +
-                "or supply an ephemeral token.",
-            missing.status,
-        )
+        assertEquals(RealtimeCredentials.MISSING_STATUS, missing.status)
+    }
+
+    @Test
+    fun providerExceptionPropagates() = runBlocking {
+        val provider = BearerTokenProvider { throw IllegalStateException("secret-token") }
+        try {
+            RealtimeCredentials.resolve("debug-key", provider)
+            fail("expected the provider exception")
+        } catch (error: IllegalStateException) {
+            assertEquals("secret-token", error.message)
+        }
+    }
+
+    @Test
+    fun voiceCredentialResolveLeavesTheCallerThread() = runBlocking {
+        val caller = Thread.currentThread()
+        val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        try {
+            val resolution = resolveVoiceCredential(
+                debugApiKey = "debug-key",
+                provider = BearerTokenProvider {
+                    assertTrue(Thread.currentThread() !== caller)
+                    "ephemeral-token"
+                },
+                dispatcher = dispatcher,
+            )
+            assertEquals(
+                RealtimeCredentials.Resolution.Ready("Bearer ephemeral-token"),
+                resolution,
+            )
+        } finally {
+            dispatcher.close()
+        }
     }
 }

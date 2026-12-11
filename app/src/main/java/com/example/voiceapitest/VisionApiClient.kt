@@ -26,11 +26,15 @@ class VisionApiClient(
         return Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
     }
 
-    private fun callVisionApi(base64Image: String, prompt: String): String {
-        val authorizationHeader = when (val resolution = RealtimeCredentials.resolve(debugApiKey, provider = null)) {
+    internal fun authorizationHeader(): String {
+        return when (val resolution = RealtimeCredentials.resolveDebugKey(debugApiKey)) {
             is RealtimeCredentials.Resolution.Missing -> throw IllegalStateException(resolution.status)
             is RealtimeCredentials.Resolution.Ready -> resolution.authorizationHeader
         }
+    }
+
+    private fun callVisionApi(base64Image: String, prompt: String): String {
+        val authorizationHeader = authorizationHeader()
         val client = OkHttpClient.Builder()
             .callTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
             .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
