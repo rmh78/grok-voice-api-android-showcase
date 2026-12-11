@@ -42,6 +42,9 @@ internal fun voiceCommunicationAttributes(): AudioAttributes = AudioAttributes.B
 
 class AudioStreamManager {
     private val pipeline = AudioPipelineState<AudioRecord, AudioTrack>()
+    private val captureEffects = CaptureEffectSession(AndroidCaptureEffects.sources) { name, stage, error ->
+        Log.w(LOG_TAG, captureEffectFailure(name, stage, error))
+    }
 
     var onPlaybackIdle: (() -> Unit)? = null
 
@@ -57,21 +60,30 @@ class AudioStreamManager {
             pipeline.abortStartCapture(epoch)
             return 0
         }
+        var published = false
         try {
-            record.startRecording()
-        } catch (error: IllegalStateException) {
-            record.release()
-            pipeline.abortStartCapture(epoch)
-            Log.w(LOG_TAG, "AudioRecord.start failed type=${error.javaClass.simpleName}")
-            return 0
+            captureEffects.attach(epoch, record.audioSessionId)
+            try {
+                record.startRecording()
+            } catch (error: IllegalStateException) {
+                captureEffects.release(epoch)
+                record.release()
+                pipeline.abortStartCapture(epoch)
+                Log.w(LOG_TAG, "AudioRecord.start failed type=${error.javaClass.simpleName}")
+                return 0
+            }
+            val thread = Thread({ captureLoop(epoch, record, onAudioData) }, "voice-capture")
+            published = pipeline.completeStartCapture(epoch, record, thread)
+            if (!published) {
+                captureEffects.release(epoch)
+                stopAndRelease(record)
+                return 0
+            }
+            Log.d(LOG_TAG, "Audio capture started at $SAMPLE_RATE Hz")
+            return SAMPLE_RATE
+        } finally {
+            if (!published) captureEffects.release(epoch)
         }
-        val thread = Thread({ captureLoop(epoch, record, onAudioData) }, "voice-capture")
-        if (!pipeline.completeStartCapture(epoch, record, thread)) {
-            stopAndRelease(record)
-            return 0
-        }
-        Log.d(LOG_TAG, "Audio capture started at $SAMPLE_RATE Hz")
-        return SAMPLE_RATE
     }
 
     fun stopCapture() {
@@ -84,6 +96,7 @@ class AudioStreamManager {
             Log.w(LOG_TAG, "AudioRecord.stop failed type=${error.javaClass.simpleName}")
         }
         stopping.thread?.join()
+        captureEffects.release(stopping.epoch)
         record?.release()
         pipeline.finishStopCapture(stopping.epoch)
         audioLevel.value = 0f
@@ -169,6 +182,7 @@ class AudioStreamManager {
         } finally {
             val owned = pipeline.takeCaptureDeviceIfStopping(epoch)
             if (owned != null) {
+                captureEffects.release(epoch)
                 stopAndRelease(owned)
                 pipeline.finishStopCapture(epoch)
                 audioLevel.value = 0f
