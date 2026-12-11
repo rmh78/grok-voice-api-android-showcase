@@ -13,7 +13,7 @@ import kotlinx.serialization.json.put
 internal object RealtimeProtocol {
     private val json = Json
 
-    private const val VOICE = "eve"
+    private const val VOICE = "liora"
     private const val INSTRUCTIONS =
         "You are a voice assistance inside the car. Answer short and precise. Don't ask additional questions! Use tools for navigate to screens inside the app."
     private const val SERVER_VAD = "server_vad"

@@ -338,7 +338,7 @@ class RealtimeProtocolTest {
         {
           "type": "session.update",
           "session": {
-            "voice": "eve",
+            "voice": "liora",
             "instructions": "You are a voice assistance inside the car. Answer short and precise. Don't ask additional questions! Use tools for navigate to screens inside the app.",
             "turn_detection": { "type": "server_vad" },
             "audio": {
