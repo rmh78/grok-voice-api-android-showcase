@@ -79,6 +79,16 @@ internal sealed interface ServerEvent {
         }
     }
 
+    data class Ping(
+        val timestamp: Long? = null,
+    ) : ServerEvent {
+        override val type: String get() = TYPE
+
+        companion object {
+            const val TYPE = "ping"
+        }
+    }
+
     data class Unknown(
         override val type: String,
     ) : ServerEvent

@@ -9,6 +9,15 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONObject
 
+internal fun disconnectVoiceSessionOnStop(
+    isChangingConfigurations: Boolean,
+    disconnect: () -> Unit,
+) {
+    if (!isChangingConfigurations) {
+        disconnect()
+    }
+}
+
 internal data class UiToolCall(
     val name: String,
     val arguments: JSONObject,

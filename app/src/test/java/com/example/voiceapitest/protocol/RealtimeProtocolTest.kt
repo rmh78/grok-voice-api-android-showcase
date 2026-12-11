@@ -217,6 +217,38 @@ class RealtimeProtocolTest {
     }
 
     @Test
+    fun pingKeepsAnIntegerTimestamp() {
+        assertEquals(
+            ServerEvent.Ping(1_700_000_000_123),
+            RealtimeProtocol.parse("""{"type":"ping","timestamp":1700000000123,"event_id":"evt_1"}"""),
+        )
+        assertEquals(ServerEvent.Ping(0), RealtimeProtocol.parse("""{"type":"ping","timestamp":0}"""))
+    }
+
+    @Test
+    fun pingOmitsAMissingTimestamp() {
+        assertEquals(ServerEvent.Ping(), RealtimeProtocol.parse("""{"type":"ping"}"""))
+        assertEquals(ServerEvent.Ping(), RealtimeProtocol.parse("""{"type":"ping","timestamp":null}"""))
+        assertEquals(ServerEvent.Ping(), RealtimeProtocol.parse("""{"type":"ping","timestamp":"170"}"""))
+        assertEquals(ServerEvent.Ping(), RealtimeProtocol.parse("""{"type":"ping","timestamp":true}"""))
+        assertEquals(ServerEvent.Ping(), RealtimeProtocol.parse("""{"type":"ping","timestamp":1.5}"""))
+    }
+
+    @Test
+    fun pongEchoesThePingTimestamp() {
+        assertJsonEquals(
+            """{"type":"pong","ping_timestamp":1700000000123}""",
+            RealtimeProtocol.pong(1_700_000_000_123),
+        )
+        assertJsonEquals("""{"type":"pong","ping_timestamp":0}""", RealtimeProtocol.pong(0))
+    }
+
+    @Test
+    fun pongOmitsAMissingTimestamp() {
+        assertJsonEquals("""{"type":"pong"}""", RealtimeProtocol.pong(null))
+    }
+
+    @Test
     fun unknownEventTypeIsPreserved() {
         val event = RealtimeProtocol.parse("""{"type":"response.done","response":{"id":"r1"}}""")
         assertEquals(ServerEvent.Unknown("response.done"), event)

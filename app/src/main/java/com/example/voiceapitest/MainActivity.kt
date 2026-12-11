@@ -227,6 +227,11 @@ class MainActivity : ComponentActivity() {
         return bitmap
     }
 
+    override fun onStop() {
+        disconnectVoiceSessionOnStop(isChangingConfigurations, voiceSession::disconnect)
+        super.onStop()
+    }
+
     override fun onDestroy() {
         voiceSession.detachUi(onToolCall, readUiTree)
         super.onDestroy()
