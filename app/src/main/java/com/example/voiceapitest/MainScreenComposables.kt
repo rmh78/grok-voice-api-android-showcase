@@ -529,14 +529,29 @@ private fun InspectorPillButton(
             border = BorderStroke(1.dp, scheme.outlineVariant)
         }
     }
+    val shownContainer = if (pill.enabled) {
+        container
+    } else {
+        scheme.surfaceContainerLowest.copy(alpha = 0.5f)
+    }
+    val shownContent = if (pill.enabled) {
+        content
+    } else {
+        scheme.onSurfaceVariant.copy(alpha = 0.45f)
+    }
+    val shownBorder = if (pill.enabled) {
+        border
+    } else {
+        BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.45f))
+    }
     Surface(
         onClick = onClick,
         enabled = pill.enabled,
         modifier = modifier.heightIn(min = 48.dp),
         shape = CircleShape,
-        color = container,
-        contentColor = content,
-        border = border,
+        color = shownContainer,
+        contentColor = shownContent,
+        border = shownBorder,
     ) {
         Box(
             modifier = Modifier
