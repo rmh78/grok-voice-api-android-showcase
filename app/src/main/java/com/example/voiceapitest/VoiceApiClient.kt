@@ -27,8 +27,9 @@ class VoiceApiClient internal constructor(
     audioFocusPlatform: AudioFocusPlatform = AudioFocusPlatform.Ignore,
     private val bearerTokenProvider: BearerTokenProvider? = null,
     private val debugApiKey: String = BuildConfig.XAI_API_KEY,
+    audio: AudioEngine = AudioStreamManager(),
 ) {
-    private val audioManager = AudioStreamManager()
+    private val audioManager = audio
     private val audioFocus = AudioFocusCoordinator(
         platform = audioFocusPlatform,
         microphoneActive = { audioManager.isCapturing() },
@@ -41,7 +42,7 @@ class VoiceApiClient internal constructor(
 
     private var webSocket: WebSocket? = null
 
-    private val fallbackHandler = Handler(Looper.getMainLooper())
+    private val fallbackHandler by lazy { Handler(Looper.getMainLooper()) }
 
     private val toolCallBatch = ToolCallBatch(
         schedule = { delayMs, action ->
@@ -112,72 +113,7 @@ class VoiceApiClient internal constructor(
                 Log.i(LOG_TAG, "onOpen code=${response.code}")
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
-                when (val event = RealtimeProtocol.parse(text)) {
-                    ServerEvent.ConversationCreated -> {
-                        logEvent(event.type, text.length)
-                        configureSession(webSocket)
-                    }
-                    ServerEvent.SessionUpdated -> {
-                        logEvent(event.type, text.length)
-                        _isConnected.value = true
-                        _status.value = "Connected"
-                    }
-                    ServerEvent.SpeechStarted -> {
-                        logEvent(event.type, text.length)
-                        _status.value = "You are speaking"
-                    }
-                    ServerEvent.SpeechStopped -> {
-                        logEvent(event.type, text.length)
-                        _status.value = "You stopped speaking"
-                    }
-                    ServerEvent.InputAudioBufferCommitted -> {
-                        logEvent(event.type, text.length)
-                        stopSpeak()
-                    }
-                    ServerEvent.ConversationItemCreated -> {
-                        logEvent(event.type, text.length)
-                        _status.value = "Voice assistant is answering"
-                    }
-                    is ServerEvent.ResponseAudioDelta -> {
-                        if (event.delta.isNotEmpty()) {
-                            audioFocus.onSignal(AudioFocusSignal.PlaybackStarted)
-                            audioManager.playAudio(event.delta)
-                        }
-                    }
-                    is ServerEvent.ResponseAudioTranscriptDelta -> {
-                        _transcript.value += event.delta
-                    }
-                    is ServerEvent.ResponseFunctionCallArgumentsDone -> {
-                        Log.i(
-                            LOG_TAG,
-                            "event=${event.type} tool=${event.name} callId=${event.callId} argsChars=${event.argumentsJson.length}",
-                        )
-                        _lastTool.value = event.name
-                        toolCallBatch.onFunctionCall(event.callId)
-                        try {
-                            handleToolCall(event.name, JSONObject(event.argumentsJson), event.callId)
-                        } catch (error: Exception) {
-                            Log.e(
-                                LOG_TAG,
-                                "tool call ${event.callId} failed type=${error.javaClass.simpleName} messageChars=${error.message?.length ?: 0}",
-                            )
-                            toolCallBatch.onOutput(event.callId, "tool failed: ${error.message}")
-                        }
-                    }
-                    is ServerEvent.Error -> {
-                        Log.e(
-                            LOG_TAG,
-                            "event=${event.type} errorType=${event.errorType} code=${event.code} messageChars=${event.message?.length ?: 0}",
-                        )
-                        event.message?.let { _status.value = it }
-                    }
-                    is ServerEvent.Unknown -> {
-                        logEvent(event.type, text.length)
-                        if (event.type == "response.done") {
-                            toolCallBatch.onResponseDone()
-                        }
-                    }
-                }
+                onServerEvent(RealtimeProtocol.parse(text), text.length, webSocket)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -186,6 +122,82 @@ class VoiceApiClient internal constructor(
                 disconnect()
             }
         })
+    }
+
+    internal fun onServerEvent(
+        event: ServerEvent,
+        messageChars: Int = 0,
+        socket: WebSocket? = null,
+    ) {
+        when (event) {
+            ServerEvent.ConversationCreated -> {
+                logEvent(event.type, messageChars)
+                (socket ?: webSocket)?.let { configureSession(it) }
+            }
+            ServerEvent.SessionUpdated -> {
+                logEvent(event.type, messageChars)
+                _isConnected.value = true
+                _status.value = "Connected"
+            }
+            ServerEvent.SpeechStarted -> {
+                logEvent(event.type, messageChars)
+                _status.value = "You are speaking"
+                audioManager.interruptPlayback()
+            }
+            ServerEvent.SpeechStopped -> {
+                logEvent(event.type, messageChars)
+                _status.value = "You stopped speaking"
+            }
+            ServerEvent.InputAudioBufferCommitted -> {
+                logEvent(event.type, messageChars)
+            }
+            ServerEvent.ConversationItemCreated -> {
+                logEvent(event.type, messageChars)
+                _status.value = "Voice assistant is answering"
+            }
+            ServerEvent.ResponseCreated -> {
+                logEvent(event.type, messageChars)
+                audioManager.openPlayback()
+            }
+            is ServerEvent.ResponseAudioDelta -> {
+                if (event.delta.isNotEmpty() && audioManager.playAudio(event.delta)) {
+                    audioFocus.onSignal(AudioFocusSignal.PlaybackStarted)
+                }
+            }
+            is ServerEvent.ResponseAudioTranscriptDelta -> {
+                _transcript.value += event.delta
+            }
+            is ServerEvent.ResponseFunctionCallArgumentsDone -> {
+                Log.i(
+                    LOG_TAG,
+                    "event=${event.type} tool=${event.name} callId=${event.callId} argsChars=${event.argumentsJson.length}",
+                )
+                _lastTool.value = event.name
+                toolCallBatch.onFunctionCall(event.callId)
+                try {
+                    handleToolCall(event.name, JSONObject(event.argumentsJson), event.callId)
+                } catch (error: Exception) {
+                    Log.e(
+                        LOG_TAG,
+                        "tool call ${event.callId} failed type=${error.javaClass.simpleName} messageChars=${error.message?.length ?: 0}",
+                    )
+                    toolCallBatch.onOutput(event.callId, "tool failed: ${error.message}")
+                }
+            }
+            is ServerEvent.Error -> {
+                Log.e(
+                    LOG_TAG,
+                    "event=${event.type} errorType=${event.errorType} code=${event.code} messageChars=${event.message?.length ?: 0}",
+                )
+                event.message?.let { _status.value = it }
+            }
+            is ServerEvent.Unknown -> {
+                logEvent(event.type, messageChars)
+                if (event.type == "response.done") {
+                    toolCallBatch.onResponseDone()
+                }
+            }
+        }
     }
 
     internal fun onAudioFocusLost() {

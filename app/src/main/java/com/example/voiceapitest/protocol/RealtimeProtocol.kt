@@ -34,6 +34,7 @@ internal object RealtimeProtocol {
             ServerEvent.SpeechStopped.type -> ServerEvent.SpeechStopped
             ServerEvent.InputAudioBufferCommitted.type -> ServerEvent.InputAudioBufferCommitted
             ServerEvent.ConversationItemCreated.type -> ServerEvent.ConversationItemCreated
+            ServerEvent.ResponseCreated.type -> ServerEvent.ResponseCreated
             ServerEvent.ResponseAudioDelta.TYPE,
             ServerEvent.ResponseAudioDelta.LEGACY_TYPE ->
                 ServerEvent.ResponseAudioDelta(obj.requireString("delta"))

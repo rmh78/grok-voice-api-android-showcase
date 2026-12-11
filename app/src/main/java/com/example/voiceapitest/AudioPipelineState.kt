@@ -12,6 +12,11 @@ internal enum class PlaybackStep {
     Stopped,
 }
 
+internal class PlaybackChunk(
+    val samples: FloatArray,
+    val generation: Int,
+)
+
 internal data class CaptureStop<C>(
     val epoch: Int,
     val device: C?,
@@ -37,6 +42,8 @@ internal class AudioPipelineState<C, P> {
 
     private var playbackPhase = Phase.Idle
     private var playbackEpoch = 0
+    private var playbackGeneration = 0
+    private var acceptedGeneration = 0
     private var playbackDevice: P? = null
     private var playbackThread: Thread? = null
     private val playbackQueue = ArrayDeque<FloatArray>()
@@ -128,8 +135,30 @@ internal class AudioPipelineState<C, P> {
         }
     }
 
+    fun acceptsPlayback(): Boolean = synchronized(lock) {
+        playbackGeneration == acceptedGeneration && playbackPhase != Phase.Stopping
+    }
+
+    fun interruptPlayback(): P? = synchronized(lock) {
+        playbackGeneration += 1
+        playbackQueue.clear()
+        if (playbackPhase == Phase.Stopping) null else playbackDevice
+    }
+
+    fun openPlayback() {
+        synchronized(lock) {
+            acceptedGeneration = playbackGeneration
+        }
+    }
+
+    fun isPlaybackStale(generation: Int): Boolean = synchronized(lock) {
+        generation != playbackGeneration
+    }
+
     fun enqueuePlayback(chunk: FloatArray): PlaybackEnqueue = synchronized(lock) {
-        when (playbackPhase) {
+        if (playbackGeneration != acceptedGeneration) {
+            PlaybackEnqueue.Rejected
+        } else when (playbackPhase) {
             Phase.Idle -> {
                 playbackPhase = Phase.Running
                 playbackQueue.add(chunk)
@@ -153,11 +182,13 @@ internal class AudioPipelineState<C, P> {
         }
     }
 
-    fun pollPlayback(epoch: Int): FloatArray? = synchronized(lock) {
+    fun pollPlayback(epoch: Int): PlaybackChunk? = synchronized(lock) {
         if (playbackPhase != Phase.Running || playbackEpoch != epoch) {
             null
         } else {
-            playbackQueue.removeFirstOrNull()
+            playbackQueue.removeFirstOrNull()?.let { samples ->
+                PlaybackChunk(samples, playbackGeneration)
+            }
         }
     }
 
