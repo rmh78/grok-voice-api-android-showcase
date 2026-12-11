@@ -38,6 +38,7 @@ class VoiceSessionViewModel @JvmOverloads constructor(
             client.sendToolCallResponse(ToolResult(call.callId, UiTreeDumpJob.UNAVAILABLE))
         },
     )
+    private val voiceLog = voiceSessionLogger(application.filesDir, BuildConfig.DEBUG)
     private val client: VoiceApiClient
     private val dumps: UiTreeDumpJob
 
@@ -49,6 +50,7 @@ class VoiceSessionViewModel @JvmOverloads constructor(
             },
             audioFocusPlatform = platform,
             bearerTokenProvider = bearerTokenProvider,
+            voiceLog = voiceLog,
         )
         dumps = UiTreeDumpJob(
             scope = dumpScope,
@@ -118,6 +120,7 @@ class VoiceSessionViewModel @JvmOverloads constructor(
         dumps.abandon()
         dumpParent.cancel()
         session.onCleared()
+        voiceLog.close()
     }
 
     private class UiBinding(

@@ -61,9 +61,13 @@ internal interface AudioEngine {
     fun interruptPlayback()
 
     fun openPlayback()
+
+    fun playbackUnderrunCount(): Int = 0
 }
 
-class AudioStreamManager : AudioEngine {
+class AudioStreamManager internal constructor(
+    private val voiceLog: VoiceSessionLogger = NoOpVoiceSessionLogger,
+) : AudioEngine {
     private val pipeline = AudioPipelineState<AudioRecord, AudioTrack>()
     private val captureEffects = CaptureEffectSession(AndroidCaptureEffects.sources) { name, stage, error ->
         Log.w(LOG_TAG, captureEffectFailure(name, stage, error))
@@ -130,6 +134,15 @@ class AudioStreamManager : AudioEngine {
 
     override fun isPlaybackActive(): Boolean = pipeline.isPlaybackActive()
 
+    override fun playbackUnderrunCount(): Int {
+        val track = pipeline.currentPlaybackDevice() ?: return 0
+        return try {
+            track.underrunCount
+        } catch (_: IllegalStateException) {
+            0
+        }
+    }
+
     internal fun acceptsPlayback(): Boolean = pipeline.acceptsPlayback()
 
     override fun stopPlayback() {
@@ -185,7 +198,7 @@ class AudioStreamManager : AudioEngine {
                 for (s in data) sum += (s * s).toDouble()
                 val rms = sqrt(sum / read)
                 audioLevel.value = rms.toFloat()
-                Log.d(LOG_TAG, "RMS: ${audioLevel.value}")
+                voiceLog.recordInput(data)
 
                 audioBuffer.add(data)
                 totalSamples += read
@@ -216,6 +229,7 @@ class AudioStreamManager : AudioEngine {
                 }
             }
         } finally {
+            voiceLog.flushInput()
             val owned = pipeline.takeCaptureDeviceIfStopping(epoch)
             if (owned != null) {
                 captureEffects.release(epoch)
