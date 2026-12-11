@@ -196,6 +196,8 @@ internal class AudioPipelineState<C, P> {
         if (playbackPhase != Phase.Running || playbackEpoch != epoch) null else playbackDevice
     }
 
+    fun currentPlaybackDevice(): P? = synchronized(lock) { playbackDevice }
+
     fun installPlaybackDevice(epoch: Int, device: P): Boolean = synchronized(lock) {
         if (playbackPhase != Phase.Running || playbackEpoch != epoch) {
             false

@@ -9,6 +9,7 @@ import com.example.voiceapitest.protocol.RealtimeProtocol
 import com.example.voiceapitest.protocol.ServerEvent
 import com.example.voiceapitest.protocol.ToolCallBatch
 import com.example.voiceapitest.protocol.ToolResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -27,9 +28,10 @@ class VoiceApiClient internal constructor(
     audioFocusPlatform: AudioFocusPlatform = AudioFocusPlatform.Ignore,
     private val bearerTokenProvider: BearerTokenProvider? = null,
     private val debugApiKey: String = BuildConfig.XAI_API_KEY,
-    audio: AudioEngine = AudioStreamManager(),
+    audio: AudioEngine? = null,
+    private val voiceLog: VoiceSessionLogger = NoOpVoiceSessionLogger,
 ) {
-    private val audioManager = audio
+    private val audioManager = audio ?: AudioStreamManager(voiceLog)
     private val audioFocus = AudioFocusCoordinator(
         platform = audioFocusPlatform,
         microphoneActive = { audioManager.isCapturing() },
@@ -49,6 +51,8 @@ class VoiceApiClient internal constructor(
 
     private var socketPublished = false
 
+    private var socketStartedAt = 0L
+
     private val fallbackHandler by lazy { Handler(Looper.getMainLooper()) }
 
     private val toolCallBatch = ToolCallBatch(
@@ -64,7 +68,7 @@ class VoiceApiClient internal constructor(
                 if (event is ClientEvent.FunctionCallOutput) {
                     Log.i(LOG_TAG, "toolResult callId=${event.callId} chars=${event.output.length}")
                 }
-                send(RealtimeProtocol.encode(event))
+                sendClient(this, event)
             }
         }
     }
@@ -93,16 +97,17 @@ class VoiceApiClient internal constructor(
 
     private val credentialConnect = CredentialConnect(
         scope = connectScope,
-        resolve = { resolveVoiceCredential(debugApiKey, bearerTokenProvider) },
+        resolve = { resolveCredential() },
         open = { authorizationHeader -> openSocket(authorizationHeader) },
         onBlocked = { status ->
             _isConnected.value = false
-            _status.value = status
+            publishError(status)
         },
     )
 
     fun connect() {
         Log.i(LOG_TAG, "connect")
+        voiceLog.start(SAMPLE_RATE)
         credentialConnect.connect()
     }
 
@@ -120,6 +125,8 @@ class VoiceApiClient internal constructor(
     }
 
     internal fun establishSocket(open: (WebSocketListener) -> WebSocket) {
+        socketStartedAt = System.currentTimeMillis()
+        voiceLog.log("ws.connecting")
         audioFocus.onSignal(AudioFocusSignal.SessionStarted)
         synchronized(sessionLock) {
             acceptingSocket = true
@@ -143,6 +150,8 @@ class VoiceApiClient internal constructor(
     internal fun socketListener(): WebSocketListener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
             publishOpening(webSocket)
+            val openedAt = System.currentTimeMillis()
+            voiceLog.log("ws.open", mapOf("ms" to (openedAt - socketStartedAt).coerceAtLeast(0)))
             Log.i(LOG_TAG, "onOpen code=${response.code}")
         }
 
@@ -171,7 +180,12 @@ class VoiceApiClient internal constructor(
     internal fun onSocketClosed(socket: WebSocket, code: Int, reason: String) {
         if (!claim(socket)) return
         Log.i(LOG_TAG, "onClosed code=$code reasonChars=${reason.length}")
-        releaseSession(close = null)
+        releaseSession(
+            close = null,
+            by = "server",
+            closeCode = code,
+            closeReasonChars = reason.length,
+        )
     }
 
     internal fun onSocketFailed(socket: WebSocket, error: Throwable) {
@@ -180,7 +194,20 @@ class VoiceApiClient internal constructor(
             LOG_TAG,
             "onFailure type=${error.javaClass.simpleName} messageChars=${error.message?.length ?: 0}",
         )
-        releaseSession(close = socket)
+        voiceLog.log(
+            "error",
+            mapOf(
+                "where" to "ws",
+                "name" to error.javaClass.simpleName,
+                "message" to error.message,
+            ),
+        )
+        releaseSession(
+            close = socket,
+            by = "error",
+            closeCode = 1000,
+            closeReasonChars = CLOSE_REASON.length,
+        )
     }
 
     internal fun onServerEvent(
@@ -189,6 +216,9 @@ class VoiceApiClient internal constructor(
         socket: WebSocket? = null,
     ) {
         if (socket != null && !isCurrent(socket)) return
+        if (event !is ServerEvent.ResponseAudioDelta) {
+            voiceLog.log("server", serverFields(event))
+        }
         when (event) {
             ServerEvent.ConversationCreated -> {
                 logEvent(event.type, messageChars)
@@ -198,32 +228,42 @@ class VoiceApiClient internal constructor(
             ServerEvent.SessionUpdated -> {
                 logEvent(event.type, messageChars)
                 _isConnected.value = true
-                _status.value = "Connected"
+                publishStatus("Connected")
             }
             ServerEvent.SpeechStarted -> {
                 logEvent(event.type, messageChars)
-                _status.value = "You are speaking"
+                voiceLog.finishOutput(audioManager.playbackUnderrunCount())
+                voiceLog.log("play.stop", mapOf("reason" to "barge-in"))
+                publishStatus("You are speaking")
                 _userTranscript.value = ""
                 audioManager.interruptPlayback()
             }
             ServerEvent.SpeechStopped -> {
                 logEvent(event.type, messageChars)
-                _status.value = "You stopped speaking"
+                voiceLog.markSpeechStopped()
+                publishStatus("You stopped speaking")
             }
             ServerEvent.InputAudioBufferCommitted -> {
                 logEvent(event.type, messageChars)
             }
             ServerEvent.ConversationItemCreated -> {
                 logEvent(event.type, messageChars)
-                _status.value = "Voice assistant is answering"
+                publishStatus("Voice assistant is answering")
             }
             ServerEvent.ResponseCreated -> {
                 logEvent(event.type, messageChars)
+                voiceLog.markResponseCreated(audioManager.playbackUnderrunCount())
                 audioManager.openPlayback()
             }
             is ServerEvent.ResponseAudioDelta -> {
-                if (event.delta.isNotEmpty() && audioManager.playAudio(event.delta)) {
-                    audioFocus.onSignal(AudioFocusSignal.PlaybackStarted)
+                if (event.delta.isNotEmpty()) {
+                    voiceLog.recordOutputDelta(
+                        decodedBase64Length(event.delta),
+                        audioManager.playbackUnderrunCount(),
+                    )
+                    if (audioManager.playAudio(event.delta)) {
+                        audioFocus.onSignal(AudioFocusSignal.PlaybackStarted)
+                    }
                 }
             }
             is ServerEvent.ResponseAudioTranscriptDelta -> {
@@ -260,18 +300,20 @@ class VoiceApiClient internal constructor(
                     LOG_TAG,
                     "event=${event.type} errorType=${event.errorType} code=${event.code} messageChars=${event.message?.length ?: 0}",
                 )
-                event.message?.let { _status.value = it }
+                event.message?.let { publishError(it) }
             }
             is ServerEvent.Ping -> {
                 logEvent(event.type, messageChars)
                 val target = socket ?: webSocket
                 if (target != null && isCurrent(target)) {
+                    voiceLog.log("client", mapOf("type" to "pong"))
                     target.send(RealtimeProtocol.pong(event.timestamp))
                 }
             }
             is ServerEvent.Unknown -> {
                 logEvent(event.type, messageChars)
                 if (event.type == "response.done") {
+                    voiceLog.finishOutput(audioManager.playbackUnderrunCount())
                     toolCallBatch.onResponseDone()
                 }
             }
@@ -279,12 +321,14 @@ class VoiceApiClient internal constructor(
     }
 
     internal fun onAudioFocusLost() {
+        val underruns = audioManager.playbackUnderrunCount()
         try {
             audioManager.stopCapture()
             audioManager.stopPlayback()
         } catch (error: RuntimeException) {
             Log.e(LOG_TAG, "audio focus loss stop failed type=${error.javaClass.simpleName}")
         }
+        voiceLog.finishOutput(underruns)
         audioFocus.onSignal(AudioFocusSignal.FocusLost)
     }
 
@@ -294,7 +338,13 @@ class VoiceApiClient internal constructor(
 
     fun disconnect() {
         Log.i(LOG_TAG, "disconnect")
-        releaseSession(takeSocket())
+        val socket = takeSocket()
+        releaseSession(
+            close = socket,
+            by = "client",
+            closeCode = if (socket != null) 1000 else null,
+            closeReasonChars = if (socket != null) CLOSE_REASON.length else 0,
+        )
     }
 
     private fun adopt(socket: WebSocket) {
@@ -330,32 +380,49 @@ class VoiceApiClient internal constructor(
         current
     }
 
-    private fun releaseSession(close: WebSocket?) {
+    private fun releaseSession(
+        close: WebSocket?,
+        by: String,
+        closeCode: Int?,
+        closeReasonChars: Int,
+    ) {
         credentialConnect.disconnect()
         toolCallBatch.reset()
         audioManager.stopCapture()
+        val underruns = audioManager.playbackUnderrunCount()
         audioManager.stopPlayback()
         audioFocus.onSignal(AudioFocusSignal.SessionEnded)
-        close?.close(1000, "Voice Agent deactivated")
+        if (closeCode != null) {
+            voiceLog.log(
+                "ws.close",
+                mapOf(
+                    "code" to closeCode,
+                    "reason_chars" to closeReasonChars,
+                    "by" to by,
+                ),
+            )
+        }
+        voiceLog.stop(by, underruns)
+        close?.close(1000, CLOSE_REASON)
         _isConnected.value = false
         _isSpeakActive.value = false
-        _status.value = "Disconnected"
+        publishStatus("Disconnected")
         _userTranscript.value = ""
     }
 
     fun startSpeak() {
         val sampleRate = audioManager.startCapture { base64Audio ->
-            webSocket?.send(
-                RealtimeProtocol.encode(ClientEvent.InputAudioBufferAppend(base64Audio)),
-            )
+            webSocket?.let { socket ->
+                sendClient(socket, ClientEvent.InputAudioBufferAppend(base64Audio))
+            }
         }
         if (sampleRate == 0) {
-            _status.value = "Microphone permission is missing"
+            publishError("Microphone permission is missing")
             return
         }
         audioFocus.onSignal(AudioFocusSignal.CaptureStarted)
         _isSpeakActive.value = true
-        _status.value = "Ready to speak"
+        publishStatus("Ready to speak")
         _lastTool.value = ""
         _transcript.value = ""
         _userTranscript.value = ""
@@ -364,13 +431,65 @@ class VoiceApiClient internal constructor(
     fun stopSpeak() {
         audioManager.stopCapture()
         _isSpeakActive.value = false
-        _status.value = "Finished conversation"
+        publishStatus("Finished conversation")
         audioFocus.onSignal(AudioFocusSignal.CaptureEnded)
     }
 
     private fun configureSession(ws: WebSocket) {
         Log.i(LOG_TAG, "configure session")
-        ws.send(RealtimeProtocol.encode(ClientEvent.SessionUpdate(SAMPLE_RATE)))
+        sendClient(ws, ClientEvent.SessionUpdate(SAMPLE_RATE))
+    }
+
+    private suspend fun resolveCredential(): RealtimeCredentials.Resolution {
+        val started = System.currentTimeMillis()
+        try {
+            val resolution = resolveVoiceCredential(debugApiKey, bearerTokenProvider)
+            logCredential(resolution, System.currentTimeMillis() - started)
+            return resolution
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            voiceLog.log(
+                "error",
+                mapOf(
+                    "where" to "token",
+                    "name" to error.javaClass.simpleName,
+                    "message" to error.message,
+                    "ms" to (System.currentTimeMillis() - started),
+                ),
+            )
+            throw error
+        }
+    }
+
+    private fun logCredential(resolution: RealtimeCredentials.Resolution, ms: Long) {
+        when (resolution) {
+            is RealtimeCredentials.Resolution.Ready -> voiceLog.log("token.ok", mapOf("ms" to ms))
+            is RealtimeCredentials.Resolution.Missing -> voiceLog.log(
+                "error",
+                mapOf(
+                    "where" to "token",
+                    "name" to "MissingCredential",
+                    "message" to resolution.status,
+                    "ms" to ms,
+                ),
+            )
+        }
+    }
+
+    private fun sendClient(socket: WebSocket, event: ClientEvent) {
+        if (event !is ClientEvent.InputAudioBufferAppend) {
+            voiceLog.log("client", clientFields(event))
+        }
+        socket.send(RealtimeProtocol.encode(event))
+    }
+
+    private fun publishStatus(text: String) {
+        _status.value = voiceStatus(text, voiceLog.sessionId)
+    }
+
+    private fun publishError(text: String) {
+        _status.value = voiceError(text, voiceLog.sessionId)
     }
 
     private fun logEvent(type: String, chars: Int) {
@@ -379,5 +498,52 @@ class VoiceApiClient internal constructor(
 
     companion object {
         private const val LOG_TAG = "VoiceApiClient"
+        private const val CLOSE_REASON = "Voice Agent deactivated"
     }
+}
+
+private fun clientFields(event: ClientEvent): Map<String, Any?> = when (event) {
+    is ClientEvent.SessionUpdate -> mapOf(
+        "type" to "session.update",
+        "target_rate" to event.sampleRate,
+    )
+    is ClientEvent.InputAudioBufferAppend -> emptyMap()
+    is ClientEvent.FunctionCallOutput -> mapOf(
+        "type" to "conversation.item.create",
+        "call_id" to event.callId,
+        "output_chars" to event.output.length,
+    )
+    ClientEvent.ResponseCreate -> mapOf("type" to "response.create")
+}
+
+private fun serverFields(event: ServerEvent): Map<String, Any?> {
+    val fields = linkedMapOf<String, Any?>("type" to event.type)
+    when (event) {
+        is ServerEvent.ResponseAudioTranscriptDelta -> fields["delta"] = event.delta
+        is ServerEvent.InputAudioTranscriptionUpdated -> {
+            fields["transcript"] = event.transcript
+            event.itemId?.let { fields["item_id"] = it }
+        }
+        is ServerEvent.InputAudioTranscriptionCompleted -> {
+            fields["transcript"] = event.transcript
+            event.itemId?.let { fields["item_id"] = it }
+        }
+        is ServerEvent.InputAudioTranscriptionDelta -> {
+            fields["delta"] = event.delta
+            event.itemId?.let { fields["item_id"] = it }
+        }
+        is ServerEvent.Error -> {
+            event.errorType?.let { fields["name"] = it }
+            event.code?.let { fields["code"] = it }
+            event.message?.let { fields["message"] = it }
+        }
+        is ServerEvent.ResponseFunctionCallArgumentsDone -> {
+            fields["name"] = event.name
+            fields["call_id"] = event.callId
+            fields["arguments_chars"] = event.argumentsJson.length
+        }
+        is ServerEvent.Ping -> event.timestamp?.let { fields["timestamp"] = it }
+        else -> Unit
+    }
+    return fields
 }
