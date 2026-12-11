@@ -10,7 +10,9 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 
-class VisionApiClient {
+class VisionApiClient(
+    private val debugApiKey: String = BuildConfig.XAI_API_KEY,
+) {
 
     fun analyzeImage(bitmap: Bitmap, prompt: String): String {
         Log.i(LOG_TAG, "analyze image promptChars=${prompt.length}")
@@ -25,6 +27,10 @@ class VisionApiClient {
     }
 
     private fun callVisionApi(base64Image: String, prompt: String): String {
+        val authorizationHeader = when (val resolution = RealtimeCredentials.resolve(debugApiKey, provider = null)) {
+            is RealtimeCredentials.Resolution.Missing -> throw IllegalStateException(resolution.status)
+            is RealtimeCredentials.Resolution.Ready -> resolution.authorizationHeader
+        }
         val client = OkHttpClient.Builder()
             .callTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
             .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
@@ -63,7 +69,7 @@ class VisionApiClient {
         Log.i(LOG_TAG, "vision request chars=${json.toString().length}")
         val request = Request.Builder()
             .url("https://api.x.ai/v1/chat/completions")
-            .addHeader("Authorization", "Bearer ${BuildConfig.XAI_API_KEY}")
+            .addHeader("Authorization", authorizationHeader)
             .addHeader("Content-Type", "application/json")
             .post(requestBody)
             .build()

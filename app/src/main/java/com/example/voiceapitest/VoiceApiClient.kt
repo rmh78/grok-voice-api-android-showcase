@@ -22,6 +22,8 @@ import java.util.concurrent.TimeUnit
 class VoiceApiClient internal constructor(
     private val handleToolCall: (name: String, args: JSONObject, callId: String) -> Unit,
     audioFocusPlatform: AudioFocusPlatform = AudioFocusPlatform.Ignore,
+    private val bearerTokenProvider: BearerTokenProvider? = null,
+    private val debugApiKey: String = BuildConfig.XAI_API_KEY,
 ) {
     private val audioManager = AudioStreamManager()
     private val audioFocus = AudioFocusCoordinator(
@@ -75,6 +77,16 @@ class VoiceApiClient internal constructor(
 
     fun connect() {
         Log.i(LOG_TAG, "connect")
+        val authorizationHeader = when (
+            val resolution = RealtimeCredentials.resolve(debugApiKey, bearerTokenProvider)
+        ) {
+            is RealtimeCredentials.Resolution.Missing -> {
+                _isConnected.value = false
+                _status.value = resolution.status
+                return
+            }
+            is RealtimeCredentials.Resolution.Ready -> resolution.authorizationHeader
+        }
         audioFocus.onSignal(AudioFocusSignal.SessionStarted)
 
         val client = OkHttpClient.Builder()
@@ -82,7 +94,7 @@ class VoiceApiClient internal constructor(
             .build()
         val request = Request.Builder()
             .url("wss://api.x.ai/v1/realtime?model=grok-voice-3.0")
-            .addHeader("Authorization", "Bearer ${BuildConfig.XAI_API_KEY}")
+            .addHeader("Authorization", authorizationHeader)
             .addHeader("OpenAI-Beta", "realtime=v1")
             .build()
 

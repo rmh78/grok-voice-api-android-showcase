@@ -15,7 +15,10 @@ internal data class UiToolCall(
     val callId: String,
 )
 
-class VoiceSessionViewModel(application: Application) : AndroidViewModel(application) {
+class VoiceSessionViewModel @JvmOverloads constructor(
+    application: Application,
+    bearerTokenProvider: BearerTokenProvider? = null,
+) : AndroidViewModel(application) {
     private val dumpParent = SupervisorJob()
     private val dumpScope = CoroutineScope(dumpParent + Dispatchers.Default)
     private val readers = CurrentReader()
@@ -36,6 +39,7 @@ class VoiceSessionViewModel(application: Application) : AndroidViewModel(applica
                 session.dispatch(UiToolCall(name, args, callId))
             },
             audioFocusPlatform = platform,
+            bearerTokenProvider = bearerTokenProvider,
         )
         dumps = UiTreeDumpJob(
             scope = dumpScope,
