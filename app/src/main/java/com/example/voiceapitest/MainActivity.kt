@@ -44,13 +44,23 @@ class MainActivity : ComponentActivity() {
 
     private val _buttonsEnabled = MutableStateFlow(false)
     private val buttonsEnabled: StateFlow<Boolean> = _buttonsEnabled
+    private var pendingConnect = false
+    private var pendingSpeak = false
 
     private val expandableListViewModel: ExpandableListViewModel by viewModels()
 
     private val requestPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
             _buttonsEnabled.value = true
+            val connect = pendingConnect
+            val speak = pendingSpeak
+            pendingConnect = false
+            pendingSpeak = false
+            if (connect) voiceSession.connect()
+            if (speak) voiceSession.startSpeak()
         } else {
+            pendingConnect = false
+            pendingSpeak = false
             Log.w(LOG_TAG, "no permission for RECORD_AUDIO granted")
         }
     }
@@ -156,16 +166,36 @@ class MainActivity : ComponentActivity() {
 
     private fun onConnectChange(enabled: Boolean) {
         if (enabled) {
-            voiceSession.connect()
+            if (ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.RECORD_AUDIO,
+                ) == PackageManager.PERMISSION_GRANTED
+            ) {
+                voiceSession.connect()
+            } else {
+                pendingConnect = true
+                requestPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
         } else {
+            pendingConnect = false
             voiceSession.disconnect()
         }
     }
 
     private fun onSpeakChange(enabled: Boolean) {
         if (enabled) {
-            voiceSession.startSpeak()
+            if (ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.RECORD_AUDIO,
+                ) == PackageManager.PERMISSION_GRANTED
+            ) {
+                voiceSession.startSpeak()
+            } else {
+                pendingSpeak = true
+                requestPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
         } else {
+            pendingSpeak = false
             voiceSession.stopSpeak()
         }
     }
