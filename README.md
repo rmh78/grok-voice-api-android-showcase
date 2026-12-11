@@ -4,7 +4,7 @@ This repository contains an example **Android application** that demonstrates th
 of the **[Grok Voice Agent API](https://docs.x.ai/docs/guides/voice/agent)** using plain websocket communication.  No text-to-speech or
 speech-to-text lib is needed, as the Grok Voice Agent API uses base64 encoded voice data directly.
 
-The client uses model `grok-voice-3.0` and voice `eve`. The realtime socket is `wss://api.x.ai/v1/realtime?model=grok-voice-3.0`.
+The client uses model `grok-voice-3.0` and voice `liora`. The realtime socket is `wss://api.x.ai/v1/realtime?model=grok-voice-3.0`.
 
 ## Use cases
 
