@@ -1,0 +1,270 @@
+package com.example.voiceapitest
+
+internal sealed interface PlaybackEnqueue {
+    data class Start(val epoch: Int) : PlaybackEnqueue
+    data object Queued : PlaybackEnqueue
+    data object Rejected : PlaybackEnqueue
+}
+
+internal enum class PlaybackStep {
+    Continue,
+    Idle,
+    Stopped,
+}
+
+internal data class CaptureStop<C>(
+    val epoch: Int,
+    val device: C?,
+    val thread: Thread?,
+)
+
+internal data class PlaybackStop(
+    val epoch: Int,
+    val thread: Thread?,
+)
+
+/**
+ * Single owner for capture and playback phases.
+ * Device objects are published and retired under the same lock that guards the phase,
+ * and callers join a thread only after releasing that lock.
+ */
+internal class AudioPipelineState<C, P> {
+    private val lock = Object()
+    private var capturePhase = Phase.Idle
+    private var captureEpoch = 0
+    private var captureDevice: C? = null
+    private var captureThread: Thread? = null
+
+    private var playbackPhase = Phase.Idle
+    private var playbackEpoch = 0
+    private var playbackDevice: P? = null
+    private var playbackThread: Thread? = null
+    private val playbackQueue = ArrayDeque<FloatArray>()
+
+    fun beginStartCapture(): Int? = synchronized(lock) {
+        if (capturePhase != Phase.Idle) {
+            null
+        } else {
+            capturePhase = Phase.Starting
+            ++captureEpoch
+        }
+    }
+
+    fun completeStartCapture(epoch: Int, device: C, thread: Thread): Boolean = synchronized(lock) {
+        if (capturePhase != Phase.Starting || captureEpoch != epoch) {
+            false
+        } else {
+            captureDevice = device
+            captureThread = thread
+            capturePhase = Phase.Running
+            thread.start()
+            true
+        }
+    }
+
+    fun abortStartCapture(epoch: Int) {
+        synchronized(lock) {
+            if (capturePhase == Phase.Starting && captureEpoch == epoch) {
+                capturePhase = Phase.Idle
+                lock.notifyAll()
+            }
+        }
+    }
+
+    fun captureOpen(epoch: Int): Boolean = synchronized(lock) {
+        capturePhase == Phase.Running && captureEpoch == epoch
+    }
+
+    fun isPlaybackActive(): Boolean = synchronized(lock) {
+        playbackPhase == Phase.Running || playbackPhase == Phase.Stopping
+    }
+
+    fun isCapturing(): Boolean = synchronized(lock) {
+        capturePhase == Phase.Starting ||
+            capturePhase == Phase.Running ||
+            capturePhase == Phase.Stopping
+    }
+
+    fun beginStopCapture(): CaptureStop<C>? = synchronized(lock) {
+        when (capturePhase) {
+            Phase.Idle -> null
+            Phase.Stopping -> {
+                waitUntilCaptureLeavesStopping()
+                null
+            }
+            Phase.Starting, Phase.Running -> {
+                val self = captureThread === Thread.currentThread()
+                capturePhase = Phase.Stopping
+                val device = captureDevice
+                val thread = captureThread
+                if (!self) {
+                    captureDevice = null
+                    captureThread = null
+                }
+                CaptureStop(captureEpoch, if (self) null else device, thread)
+            }
+        }
+    }
+
+    fun takeCaptureDeviceIfStopping(epoch: Int): C? = synchronized(lock) {
+        if (capturePhase != Phase.Stopping || captureEpoch != epoch) {
+            null
+        } else {
+            val device = captureDevice
+            captureDevice = null
+            captureThread = null
+            device
+        }
+    }
+
+    fun finishStopCapture(epoch: Int) {
+        synchronized(lock) {
+            if (captureEpoch == epoch && capturePhase == Phase.Stopping) {
+                capturePhase = Phase.Idle
+                captureDevice = null
+                captureThread = null
+                lock.notifyAll()
+            }
+        }
+    }
+
+    fun enqueuePlayback(chunk: FloatArray): PlaybackEnqueue = synchronized(lock) {
+        when (playbackPhase) {
+            Phase.Idle -> {
+                playbackPhase = Phase.Running
+                playbackQueue.add(chunk)
+                PlaybackEnqueue.Start(++playbackEpoch)
+            }
+            Phase.Running -> {
+                playbackQueue.add(chunk)
+                PlaybackEnqueue.Queued
+            }
+            Phase.Starting, Phase.Stopping -> PlaybackEnqueue.Rejected
+        }
+    }
+
+    fun launchPlayback(epoch: Int, thread: Thread): Boolean = synchronized(lock) {
+        if (playbackPhase != Phase.Running || playbackEpoch != epoch || playbackThread != null) {
+            false
+        } else {
+            playbackThread = thread
+            thread.start()
+            true
+        }
+    }
+
+    fun pollPlayback(epoch: Int): FloatArray? = synchronized(lock) {
+        if (playbackPhase != Phase.Running || playbackEpoch != epoch) {
+            null
+        } else {
+            playbackQueue.removeFirstOrNull()
+        }
+    }
+
+    fun playbackDevice(epoch: Int): P? = synchronized(lock) {
+        if (playbackPhase != Phase.Running || playbackEpoch != epoch) null else playbackDevice
+    }
+
+    fun installPlaybackDevice(epoch: Int, device: P): Boolean = synchronized(lock) {
+        if (playbackPhase != Phase.Running || playbackEpoch != epoch) {
+            false
+        } else {
+            playbackDevice = device
+            true
+        }
+    }
+
+    fun continuePlayback(epoch: Int): PlaybackStep = synchronized(lock) {
+        if (playbackEpoch != epoch || playbackPhase != Phase.Running) {
+            PlaybackStep.Stopped
+        } else if (playbackQueue.isNotEmpty()) {
+            PlaybackStep.Continue
+        } else {
+            playbackPhase = Phase.Idle
+            playbackThread = null
+            lock.notifyAll()
+            PlaybackStep.Idle
+        }
+    }
+
+    fun beginStopPlayback(): PlaybackStop? = synchronized(lock) {
+        when (playbackPhase) {
+            Phase.Idle, Phase.Starting -> null
+            Phase.Stopping -> {
+                waitUntilPlaybackLeavesStopping()
+                null
+            }
+            Phase.Running -> {
+                playbackPhase = Phase.Stopping
+                playbackQueue.clear()
+                PlaybackStop(playbackEpoch, playbackThread)
+            }
+        }
+    }
+
+    fun finishStopPlayback(epoch: Int): P? = synchronized(lock) {
+        if (playbackPhase != Phase.Stopping || playbackEpoch != epoch) {
+            null
+        } else {
+            playbackPhase = Phase.Idle
+            playbackThread = null
+            val device = playbackDevice
+            playbackDevice = null
+            lock.notifyAll()
+            device
+        }
+    }
+
+    fun abandonPlayback(epoch: Int): P? = synchronized(lock) {
+        if (playbackEpoch != epoch || playbackPhase != Phase.Running) {
+            null
+        } else {
+            playbackPhase = Phase.Idle
+            playbackThread = null
+            playbackQueue.clear()
+            val device = playbackDevice
+            playbackDevice = null
+            lock.notifyAll()
+            device
+        }
+    }
+
+    fun takeIdlePlaybackDevice(): P? = synchronized(lock) {
+        if (playbackPhase != Phase.Idle) {
+            null
+        } else {
+            val device = playbackDevice
+            playbackDevice = null
+            device
+        }
+    }
+
+    private fun waitUntilCaptureLeavesStopping() {
+        while (capturePhase == Phase.Stopping) {
+            try {
+                lock.wait()
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return
+            }
+        }
+    }
+
+    private fun waitUntilPlaybackLeavesStopping() {
+        while (playbackPhase == Phase.Stopping) {
+            try {
+                lock.wait()
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return
+            }
+        }
+    }
+
+    private enum class Phase {
+        Idle,
+        Starting,
+        Running,
+        Stopping,
+    }
+}

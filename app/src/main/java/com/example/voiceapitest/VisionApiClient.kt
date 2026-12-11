@@ -13,7 +13,7 @@ import java.io.ByteArrayOutputStream
 class VisionApiClient {
 
     fun analyzeImage(bitmap: Bitmap, prompt: String): String {
-        Log.i(LOG_TAG, "analyze image with prompt: $prompt")
+        Log.i(LOG_TAG, "analyze image promptChars=${prompt.length}")
         val base64Image = bitmapToBase64(bitmap)
         return callVisionApi(base64Image, prompt)
     }
@@ -60,7 +60,7 @@ class VisionApiClient {
         }
         """.trimIndent())
         val requestBody = json.toString().toRequestBody("application/json".toMediaType())
-        Log.i(LOG_TAG, "requestBody: $json")
+        Log.i(LOG_TAG, "vision request chars=${json.toString().length}")
         val request = Request.Builder()
             .url("https://api.x.ai/v1/chat/completions")
             .addHeader("Authorization", "Bearer ${BuildConfig.XAI_API_KEY}")
@@ -70,12 +70,12 @@ class VisionApiClient {
 
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
-                Log.e(LOG_TAG, "Vision API call failed: ${response.code} ${response.message}")
+                Log.e(LOG_TAG, "vision call failed code=${response.code}")
                 throw Exception("Vision API call failed: ${response.code} ${response.message}")
             }
 
             val responseBody = response.body.string()
-            Log.i(LOG_TAG, "response: $responseBody")
+            Log.i(LOG_TAG, "vision response chars=${responseBody.length}")
 
             return JSONObject(responseBody)
                 .getJSONArray("choices")

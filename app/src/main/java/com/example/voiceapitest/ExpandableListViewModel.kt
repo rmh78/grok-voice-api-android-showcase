@@ -22,7 +22,7 @@ class ExpandableListViewModel : ViewModel() {
     }
 
     fun scrollToAndExpand(index: Int) {
-        Log.i(LOG_TAG, "scrollToAndExpand: $index")
+        Log.i(LOG_TAG, "scrollToAndExpand")
         setExpandedIndex(index)
         _scrollCommands.tryEmit(index) // Non-blocking
     }

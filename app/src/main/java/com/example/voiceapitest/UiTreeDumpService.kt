@@ -123,7 +123,7 @@ class UiTreeDumpService : AccessibilityService() {
 
         GlobalScope.launch(Dispatchers.Main) {
             val dump = JSONArray(elements).toString()
-            Log.d(LOG_TAG, "UI-Tree dump: $dump")
+            Log.d(LOG_TAG, "ui-tree chars=${dump.length} elements=${elements.size}")
             UiTreeRepository.sendUiTree(dump)
         }
     }
