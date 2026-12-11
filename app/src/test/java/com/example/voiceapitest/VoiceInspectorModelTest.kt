@@ -140,4 +140,74 @@ class VoiceInspectorModelTest {
             transcriptHint(TranscriptRole.You, InspectorLiveState.Listening),
         )
     }
+
+    @Test
+    fun sessionPillConnectsUntilTheSessionIsUp() {
+        assertEquals(
+            InspectorPill(
+                label = "Connect",
+                enabled = true,
+                emphasis = InspectorPillEmphasis.Primary,
+            ),
+            inspectorSessionPill(isConnected = false),
+        )
+        assertEquals(
+            InspectorPill(
+                label = "Disconnect",
+                enabled = true,
+                emphasis = InspectorPillEmphasis.Tonal,
+            ),
+            inspectorSessionPill(isConnected = true),
+        )
+    }
+
+    @Test
+    fun micPillMutesWhileListeningAndUnmutesWhileQuiet() {
+        assertEquals(
+            InspectorPill(
+                label = "Mute",
+                enabled = true,
+                emphasis = InspectorPillEmphasis.Tonal,
+            ),
+            inspectorMicPill(isConnected = true, isSpeakActive = true),
+        )
+        assertEquals(
+            InspectorPill(
+                label = "Unmute",
+                enabled = true,
+                emphasis = InspectorPillEmphasis.Accent,
+            ),
+            inspectorMicPill(isConnected = true, isSpeakActive = false),
+        )
+    }
+
+    @Test
+    fun micPillStaysDisabledUntilConnected() {
+        assertEquals(
+            InspectorPill(
+                label = "Unmute",
+                enabled = false,
+                emphasis = InspectorPillEmphasis.Tonal,
+            ),
+            inspectorMicPill(isConnected = false, isSpeakActive = false),
+        )
+        assertEquals(
+            InspectorPill(
+                label = "Mute",
+                enabled = false,
+                emphasis = InspectorPillEmphasis.Tonal,
+            ),
+            inspectorMicPill(isConnected = false, isSpeakActive = true),
+        )
+    }
+
+    @Test
+    fun lastToolPillShowsNoneUntilANameExists() {
+        assertEquals(LastToolPill(text = "None", present = false), lastToolPill(""))
+        assertEquals(LastToolPill(text = "None", present = false), lastToolPill("   "))
+        assertEquals(
+            LastToolPill(text = "navigate_to_screen", present = true),
+            lastToolPill("navigate_to_screen"),
+        )
+    }
 }

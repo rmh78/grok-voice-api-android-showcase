@@ -25,6 +25,7 @@ class LastToolRetentionTest {
     fun tearDown() {
         Dispatchers.resetMain()
     }
+
     @Test
     fun toolNameStaysAfterTheResultAndTheNextSpeechTurn() {
         val client = client()

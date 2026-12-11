@@ -77,3 +77,60 @@ private fun statusLine(status: String, match: MatchResult): InspectorStatusLine 
         sessionBadge = "session ${match.groupValues[1]}",
     )
 }
+
+internal enum class InspectorPillEmphasis {
+    Primary,
+    Tonal,
+    Accent,
+}
+
+internal data class InspectorPill(
+    val label: String,
+    val enabled: Boolean,
+    val emphasis: InspectorPillEmphasis,
+)
+
+internal data class LastToolPill(
+    val text: String,
+    val present: Boolean,
+)
+
+internal fun inspectorSessionPill(isConnected: Boolean): InspectorPill {
+    return if (isConnected) {
+        InspectorPill(
+            label = "Disconnect",
+            enabled = true,
+            emphasis = InspectorPillEmphasis.Tonal,
+        )
+    } else {
+        InspectorPill(
+            label = "Connect",
+            enabled = true,
+            emphasis = InspectorPillEmphasis.Primary,
+        )
+    }
+}
+
+internal fun inspectorMicPill(isConnected: Boolean, isSpeakActive: Boolean): InspectorPill {
+    return if (isSpeakActive) {
+        InspectorPill(
+            label = "Mute",
+            enabled = isConnected,
+            emphasis = InspectorPillEmphasis.Tonal,
+        )
+    } else {
+        InspectorPill(
+            label = "Unmute",
+            enabled = isConnected,
+            emphasis = if (isConnected) InspectorPillEmphasis.Accent else InspectorPillEmphasis.Tonal,
+        )
+    }
+}
+
+internal fun lastToolPill(lastTool: String): LastToolPill {
+    val present = lastTool.isNotBlank()
+    return LastToolPill(
+        text = if (present) lastTool else "None",
+        present = present,
+    )
+}
