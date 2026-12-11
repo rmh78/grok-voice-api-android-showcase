@@ -45,6 +45,10 @@ class VoiceApiClient internal constructor(
     @Volatile
     private var webSocket: WebSocket? = null
 
+    private var acceptingSocket = false
+
+    private var socketPublished = false
+
     private val fallbackHandler by lazy { Handler(Looper.getMainLooper()) }
 
     private val toolCallBatch = ToolCallBatch(
@@ -109,7 +113,24 @@ class VoiceApiClient internal constructor(
             .addHeader("OpenAI-Beta", "realtime=v1")
             .build()
 
-        adopt(client.newWebSocket(request, socketListener()))
+        establishSocket { listener -> client.newWebSocket(request, listener) }
+    }
+
+    internal fun establishSocket(open: (WebSocketListener) -> WebSocket) {
+        audioFocus.onSignal(AudioFocusSignal.SessionStarted)
+        synchronized(sessionLock) {
+            acceptingSocket = true
+            socketPublished = false
+            try {
+                val created = open(socketListener())
+                if (!socketPublished) {
+                    webSocket = created
+                    socketPublished = true
+                }
+            } finally {
+                acceptingSocket = false
+            }
+        }
     }
 
     internal fun bindSocket(socket: WebSocket) {
@@ -118,23 +139,28 @@ class VoiceApiClient internal constructor(
 
     internal fun socketListener(): WebSocketListener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
+            publishOpening(webSocket)
             Log.i(LOG_TAG, "onOpen code=${response.code}")
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            publishOpening(webSocket)
             if (!isCurrent(webSocket)) return
             onServerEvent(RealtimeProtocol.parse(text), text.length, webSocket)
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            publishOpening(webSocket)
             webSocket.close(code, reason)
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            publishOpening(webSocket)
             onSocketClosed(webSocket, code, reason)
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            publishOpening(webSocket)
             onSocketFailed(webSocket, t)
         }
     }
@@ -260,6 +286,15 @@ class VoiceApiClient internal constructor(
     private fun adopt(socket: WebSocket) {
         audioFocus.onSignal(AudioFocusSignal.SessionStarted)
         synchronized(sessionLock) { webSocket = socket }
+    }
+
+    private fun publishOpening(socket: WebSocket) {
+        synchronized(sessionLock) {
+            if (acceptingSocket && !socketPublished) {
+                webSocket = socket
+                socketPublished = true
+            }
+        }
     }
 
     private fun isCurrent(socket: WebSocket): Boolean = synchronized(sessionLock) {

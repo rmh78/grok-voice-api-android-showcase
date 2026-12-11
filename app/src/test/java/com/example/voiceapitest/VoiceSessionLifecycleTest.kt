@@ -18,6 +18,27 @@ class VoiceSessionLifecycleTest {
     private val json = Json
 
     @Test
+    fun immediateCallbackDuringOpenIsTheActiveSocket() {
+        val session = Session()
+        val socket = ScriptedSocket()
+        lateinit var listener: WebSocketListener
+        session.client.establishSocket { created ->
+            listener = created
+            created.onFailure(socket, IOException("immediate"), null)
+            socket
+        }
+
+        assertEquals(listOf(1000 to "Voice Agent deactivated"), socket.closes)
+        assertEquals(listOf("request", "abandon"), session.focus.calls)
+        assertEquals(listOf("stopCapture", "stopPlayback"), session.audio.calls)
+        assertEquals("Disconnected", session.client.status.value)
+        assertFalse(session.client.isConnected.value)
+        assertFalse(session.client.isSpeakActive.value)
+        listener.onMessage(socket, """{"type":"ping","timestamp":1}""")
+        assertTrue(socket.sent.isEmpty())
+    }
+
+    @Test
     fun activePingIsAnsweredWithPong() {
         val session = Session()
         val socket = session.bind()
