@@ -543,7 +543,17 @@ private fun clientFields(event: ClientEvent): Map<String, Any?> = when (event) {
         "call_id" to event.callId,
         "output_chars" to event.output.length,
     )
-    ClientEvent.ResponseCreate -> mapOf("type" to "response.create")
+    is ClientEvent.ResponseCreate -> {
+        val instructions = event.instructions
+        if (instructions == null) {
+            mapOf("type" to "response.create")
+        } else {
+            mapOf(
+                "type" to "response.create",
+                "instructions_chars" to instructions.length,
+            )
+        }
+    }
 }
 
 private fun serverFields(event: ServerEvent): Map<String, Any?> {

@@ -88,8 +88,15 @@ internal object RealtimeProtocol {
                     },
                 )
             }
-            ClientEvent.ResponseCreate -> buildJsonObject {
+            is ClientEvent.ResponseCreate -> buildJsonObject {
                 put("type", "response.create")
+                val instructions = event.instructions
+                if (instructions != null) {
+                    put(
+                        "response",
+                        buildJsonObject { put("instructions", instructions) },
+                    )
+                }
             }
         }
         return json.encodeToString(JsonElement.serializer(), element)
@@ -110,7 +117,7 @@ internal object RealtimeProtocol {
             add(ClientEvent.FunctionCallOutput(callId = result.callId, output = result.output))
         }
         if (results.isNotEmpty()) {
-            add(ClientEvent.ResponseCreate)
+            add(ClientEvent.ResponseCreate())
         }
     }
 

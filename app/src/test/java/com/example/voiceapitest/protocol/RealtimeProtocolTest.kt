@@ -401,6 +401,23 @@ class RealtimeProtocolTest {
     }
 
     @Test
+    fun responseCreateWithoutInstructionsStaysBare() {
+        assertJsonEquals(
+            """{"type":"response.create"}""",
+            RealtimeProtocol.encode(ClientEvent.ResponseCreate()),
+        )
+    }
+
+    @Test
+    fun responseCreateCarriesPerResponseInstructions() {
+        val instructions = "Begrüße den Nutzer einmal auf Deutsch."
+        assertJsonEquals(
+            """{"type":"response.create","response":{"instructions":"$instructions"}}""",
+            RealtimeProtocol.encode(ClientEvent.ResponseCreate(instructions = instructions)),
+        )
+    }
+
+    @Test
     fun toolResultMessagesAreFunctionOutputThenResponseCreate() {
         val output = "line\n\"quoted\" \\ slash/end"
         val encoded = RealtimeProtocol.toolResultMessages(
