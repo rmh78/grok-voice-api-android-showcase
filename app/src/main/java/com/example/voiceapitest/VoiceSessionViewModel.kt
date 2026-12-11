@@ -3,6 +3,9 @@ package com.example.voiceapitest
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import com.example.voiceapitest.protocol.ToolResult
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONObject
 
@@ -13,21 +16,31 @@ internal data class UiToolCall(
 )
 
 class VoiceSessionViewModel(application: Application) : AndroidViewModel(application) {
-    private val session = VoiceSessionOwner<UiToolCall>(disconnect = { client.disconnect() })
+    private val dumpParent = SupervisorJob()
+    private val dumpScope = CoroutineScope(dumpParent + Dispatchers.Default)
+    private val readers = CurrentReader()
+    private var binding: UiBinding? = null
+    private val session = VoiceSessionOwner<UiToolCall>(
+        disconnect = { client.disconnect() },
+        onUndelivered = { call ->
+            client.sendToolCallResponse(ToolResult(call.callId, UiTreeDumpJob.UNAVAILABLE))
+        },
+    )
     private val client: VoiceApiClient
+    private val dumps: UiTreeDumpJob
 
     init {
         val platform = AndroidAudioFocus(application) { client.onAudioFocusLost() }
         client = VoiceApiClient(
             handleToolCall = { name, args, callId ->
-                val delivered = session.dispatch(UiToolCall(name, args, callId))
-                if (!delivered) {
-                    client.sendToolCallResponse(
-                        ToolResult(callId = callId, output = "ui unavailable"),
-                    )
-                }
+                session.dispatch(UiToolCall(name, args, callId))
             },
             audioFocusPlatform = platform,
+        )
+        dumps = UiTreeDumpJob(
+            scope = dumpScope,
+            awaitDump = { readers.read() },
+            send = { client.sendToolCallResponse(it) },
         )
     }
 
@@ -59,11 +72,40 @@ class VoiceSessionViewModel(application: Application) : AndroidViewModel(applica
 
     internal fun sendToolCallResponse(result: ToolResult) = client.sendToolCallResponse(result)
 
-    internal fun attachUi(handler: (UiToolCall) -> Unit) = session.attach(handler)
+    internal fun trackUiTree(callId: String) = dumps.start(callId)
 
-    internal fun detachUi(handler: (UiToolCall) -> Unit) = session.detach(handler)
+    internal fun attachUi(handler: (UiToolCall) -> Unit, readTree: suspend () -> String?) {
+        val wrapped: (UiToolCall) -> Unit = { call ->
+            try {
+                handler(call)
+            } catch (error: Exception) {
+                client.sendToolCallResponse(
+                    ToolResult(call.callId, "tool failed: ${error.message}"),
+                )
+            }
+        }
+        binding = UiBinding(handler, wrapped)
+        readers.attach(readTree)
+        session.attach(wrapped)
+    }
+
+    internal fun detachUi(handler: (UiToolCall) -> Unit, readTree: suspend () -> String?) {
+        readers.detach(readTree)
+        val current = binding
+        if (current != null && current.source === handler) {
+            session.detach(current.wrapped)
+            binding = null
+        }
+    }
 
     override fun onCleared() {
+        dumps.abandon()
+        dumpParent.cancel()
         session.onCleared()
     }
+
+    private class UiBinding(
+        val source: (UiToolCall) -> Unit,
+        val wrapped: (UiToolCall) -> Unit,
+    )
 }

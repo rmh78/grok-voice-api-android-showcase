@@ -35,6 +35,7 @@ class MainActivity : ComponentActivity() {
     private val onToolCall: (UiToolCall) -> Unit = { call ->
         handleToolCall(call.name, call.arguments, call.callId)
     }
+    private val readUiTree: suspend () -> String? = { triggerDumpAndWait("nav_host", 5_000L) }
 
     private val visionApiClient = VisionApiClient()
 
@@ -55,7 +56,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        voiceSession.attachUi(onToolCall)
+        voiceSession.attachUi(onToolCall, readUiTree)
 
         checkAccessibilityService()
         checkPermissions()
@@ -177,12 +178,7 @@ class MainActivity : ComponentActivity() {
                 val response = visionApiClient.analyzeImage(bitmap, userPrompt)
                 voiceSession.sendToolCallResponse(ToolResult(callId = callId, output = response))
             }
-            "analyze_ui_with_ui_tree" -> {
-                lifecycleScope.launch {
-                    val response = triggerDumpAndWait("nav_host", 5000L)
-                    voiceSession.sendToolCallResponse(uiTreeReply(callId, response))
-                }
-            }
+            "analyze_ui_with_ui_tree" -> voiceSession.trackUiTree(callId)
             "navigate_to_screen" -> {
                 val destination = args.getString("destination")
                 val success = navigateToDestination(destination)
@@ -230,7 +226,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        voiceSession.detachUi(onToolCall)
+        voiceSession.detachUi(onToolCall, readUiTree)
         super.onDestroy()
     }
 
