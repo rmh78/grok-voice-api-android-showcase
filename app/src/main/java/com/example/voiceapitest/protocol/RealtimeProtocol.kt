@@ -19,6 +19,7 @@ internal object RealtimeProtocol {
         "You are a voice assistance inside the car. Answer short and precise. Don't ask additional questions! Use tools for navigate to screens inside the app."
     private const val SERVER_VAD = "server_vad"
     private const val PCM_FORMAT = "audio/pcm"
+    private const val TRANSCRIBE_MODEL = "grok-transcribe"
 
     fun parse(text: String): ServerEvent {
         val element = try {
@@ -42,6 +43,21 @@ internal object RealtimeProtocol {
             ServerEvent.ResponseAudioTranscriptDelta.TYPE,
             ServerEvent.ResponseAudioTranscriptDelta.LEGACY_TYPE ->
                 ServerEvent.ResponseAudioTranscriptDelta(obj.requireString("delta"))
+            ServerEvent.InputAudioTranscriptionUpdated.TYPE ->
+                ServerEvent.InputAudioTranscriptionUpdated(
+                    transcript = obj.textOrEmpty("transcript"),
+                    itemId = obj.optionalItemId(),
+                )
+            ServerEvent.InputAudioTranscriptionCompleted.TYPE ->
+                ServerEvent.InputAudioTranscriptionCompleted(
+                    transcript = obj.textOrEmpty("transcript"),
+                    itemId = obj.optionalItemId(),
+                )
+            ServerEvent.InputAudioTranscriptionDelta.TYPE ->
+                ServerEvent.InputAudioTranscriptionDelta(
+                    delta = obj.textOrEmpty("delta"),
+                    itemId = obj.optionalItemId(),
+                )
             ServerEvent.Error.TYPE -> parseError(obj)
             ServerEvent.ResponseFunctionCallArgumentsDone.TYPE ->
                 ServerEvent.ResponseFunctionCallArgumentsDone(
@@ -109,7 +125,7 @@ internal object RealtimeProtocol {
                 put(
                     "audio",
                     buildJsonObject {
-                        put("input", audioFormat(sampleRate))
+                        put("input", inputAudio(sampleRate))
                         put("output", audioFormat(sampleRate))
                     },
                 )
@@ -129,13 +145,20 @@ internal object RealtimeProtocol {
         )
     }
 
+    private fun pcmFormat(sampleRate: Int): JsonObject = buildJsonObject {
+        put("type", PCM_FORMAT)
+        put("rate", sampleRate)
+    }
+
     private fun audioFormat(sampleRate: Int): JsonObject = buildJsonObject {
+        put("format", pcmFormat(sampleRate))
+    }
+
+    private fun inputAudio(sampleRate: Int): JsonObject = buildJsonObject {
+        put("format", pcmFormat(sampleRate))
         put(
-            "format",
-            buildJsonObject {
-                put("type", PCM_FORMAT)
-                put("rate", sampleRate)
-            },
+            "transcription",
+            buildJsonObject { put("model", TRANSCRIBE_MODEL) },
         )
     }
 
@@ -218,6 +241,11 @@ private fun JsonObject.lenientString(key: String): String? {
     val value = this[key] as? JsonPrimitive ?: return null
     return if (value.isString) value.content else null
 }
+
+private fun JsonObject.textOrEmpty(key: String): String = lenientString(key).orEmpty()
+
+private fun JsonObject.optionalItemId(): String? =
+    lenientString("item_id")?.takeIf { it.isNotBlank() }
 
 private fun JsonObject.optionalLong(key: String): Long? {
     val value = this[key] as? JsonPrimitive ?: return null

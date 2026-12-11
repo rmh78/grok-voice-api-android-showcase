@@ -53,6 +53,39 @@ internal sealed interface ServerEvent {
         }
     }
 
+    data class InputAudioTranscriptionUpdated(
+        val transcript: String,
+        val itemId: String? = null,
+    ) : ServerEvent {
+        override val type: String get() = TYPE
+
+        companion object {
+            const val TYPE = "conversation.item.input_audio_transcription.updated"
+        }
+    }
+
+    data class InputAudioTranscriptionCompleted(
+        val transcript: String,
+        val itemId: String? = null,
+    ) : ServerEvent {
+        override val type: String get() = TYPE
+
+        companion object {
+            const val TYPE = "conversation.item.input_audio_transcription.completed"
+        }
+    }
+
+    data class InputAudioTranscriptionDelta(
+        val delta: String,
+        val itemId: String? = null,
+    ) : ServerEvent {
+        override val type: String get() = TYPE
+
+        companion object {
+            const val TYPE = "conversation.item.input_audio_transcription.delta"
+        }
+    }
+
     data class Error(
         val errorType: String? = null,
         val code: String? = null,

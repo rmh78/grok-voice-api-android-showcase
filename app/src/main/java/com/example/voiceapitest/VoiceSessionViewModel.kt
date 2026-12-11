@@ -75,6 +75,9 @@ class VoiceSessionViewModel @JvmOverloads constructor(
     val transcript: StateFlow<String>
         get() = client.transcript
 
+    val userTranscript: StateFlow<String>
+        get() = client.userTranscript
+
     fun connect() = client.connect()
 
     fun disconnect() = client.disconnect()

@@ -2,6 +2,7 @@ package com.example.voiceapitest.protocol
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
@@ -104,6 +105,82 @@ class RealtimeProtocolTest {
             """{"type":"response.output_audio_transcript.delta","delta":"Say \"hi\""}""",
         )
         assertEquals(ServerEvent.ResponseAudioTranscriptDelta("Say \"hi\""), event)
+    }
+
+    @Test
+    fun inputAudioTranscriptionUpdatedKeepsTheCumulativeTranscript() {
+        assertEquals(
+            ServerEvent.InputAudioTranscriptionUpdated(transcript = "hello there", itemId = "item_1"),
+            RealtimeProtocol.parse(
+                """{"type":"conversation.item.input_audio_transcription.updated","transcript":"hello there","item_id":"item_1","event_id":"e1"}""",
+            ),
+        )
+    }
+
+    @Test
+    fun inputAudioTranscriptionCompletedKeepsTheFinalTranscript() {
+        assertEquals(
+            ServerEvent.InputAudioTranscriptionCompleted(transcript = "hello there", itemId = "item_9"),
+            RealtimeProtocol.parse(
+                """{"type":"conversation.item.input_audio_transcription.completed","transcript":"hello there","item_id":"item_9"}""",
+            ),
+        )
+    }
+
+    @Test
+    fun inputAudioTranscriptionDeltaKeepsTheIncrementalText() {
+        assertEquals(
+            ServerEvent.InputAudioTranscriptionDelta(delta = "hel", itemId = "item_2"),
+            RealtimeProtocol.parse(
+                """{"type":"conversation.item.input_audio_transcription.delta","delta":"hel","item_id":"item_2"}""",
+            ),
+        )
+    }
+
+    @Test
+    fun inputAudioTranscriptionAllowsMissingOrBlankFields() {
+        assertEquals(
+            ServerEvent.InputAudioTranscriptionUpdated(transcript = "", itemId = null),
+            RealtimeProtocol.parse("""{"type":"conversation.item.input_audio_transcription.updated"}"""),
+        )
+        assertEquals(
+            ServerEvent.InputAudioTranscriptionUpdated(transcript = "", itemId = null),
+            RealtimeProtocol.parse(
+                """{"type":"conversation.item.input_audio_transcription.updated","transcript":"","item_id":"","content_index":0}""",
+            ),
+        )
+        assertEquals(
+            ServerEvent.InputAudioTranscriptionUpdated(transcript = "", itemId = null),
+            RealtimeProtocol.parse(
+                """{"type":"conversation.item.input_audio_transcription.updated","transcript":null,"item_id":1}""",
+            ),
+        )
+        assertEquals(
+            ServerEvent.InputAudioTranscriptionCompleted(transcript = " ", itemId = null),
+            RealtimeProtocol.parse(
+                """{"type":"conversation.item.input_audio_transcription.completed","transcript":" ","item_id":" "}""",
+            ),
+        )
+        assertEquals(
+            ServerEvent.InputAudioTranscriptionCompleted(transcript = "", itemId = null),
+            RealtimeProtocol.parse("""{"type":"conversation.item.input_audio_transcription.completed"}"""),
+        )
+        assertEquals(
+            ServerEvent.InputAudioTranscriptionDelta(delta = "", itemId = null),
+            RealtimeProtocol.parse("""{"type":"conversation.item.input_audio_transcription.delta"}"""),
+        )
+        assertEquals(
+            ServerEvent.InputAudioTranscriptionDelta(delta = "", itemId = null),
+            RealtimeProtocol.parse(
+                """{"type":"conversation.item.input_audio_transcription.delta","delta":"","item_id":""}""",
+            ),
+        )
+        assertEquals(
+            ServerEvent.InputAudioTranscriptionDelta(delta = "", itemId = null),
+            RealtimeProtocol.parse(
+                """{"type":"conversation.item.input_audio_transcription.delta","delta":12,"item_id":true}""",
+            ),
+        )
     }
 
     @Test
@@ -292,6 +369,17 @@ class RealtimeProtocolTest {
     }
 
     @Test
+    fun sessionUpdateEnablesGrokTranscribe() {
+        val encoded = RealtimeProtocol.encode(ClientEvent.SessionUpdate(24_000))
+        val root = json.parseToJsonElement(encoded) as JsonObject
+        val session = root.getValue("session") as JsonObject
+        val audio = session.getValue("audio") as JsonObject
+        val input = audio.getValue("input") as JsonObject
+        val transcription = input.getValue("transcription") as JsonObject
+        assertEquals(JsonPrimitive("grok-transcribe"), transcription.getValue("model"))
+    }
+
+    @Test
     fun sessionUpdateMatchesTheCurrentSessionAndOmitsTheScreenshotTool() {
         val encoded = RealtimeProtocol.encode(ClientEvent.SessionUpdate(24_000))
         assertJsonEquals(expectedSession(24_000), encoded)
@@ -382,7 +470,10 @@ class RealtimeProtocolTest {
             "instructions": "You are a voice assistance inside the car. Answer short and precise. Don't ask additional questions! Use tools for navigate to screens inside the app.",
             "turn_detection": { "type": "server_vad" },
             "audio": {
-              "input": { "format": { "type": "audio/pcm", "rate": $sampleRate } },
+              "input": {
+                "format": { "type": "audio/pcm", "rate": $sampleRate },
+                "transcription": { "model": "grok-transcribe" }
+              },
               "output": { "format": { "type": "audio/pcm", "rate": $sampleRate } }
             },
             "tools": [

@@ -74,6 +74,7 @@ class MainActivity : ComponentActivity() {
                 val status by voiceSession.status.collectAsState()
                 val lastTool by voiceSession.lastTool.collectAsState()
                 val transcript by voiceSession.transcript.collectAsState()
+                val userTranscript by voiceSession.userTranscript.collectAsState()
 
                 MainScreen(
                     data = MainScreenData(
@@ -84,6 +85,7 @@ class MainActivity : ComponentActivity() {
                         status = status,
                         lastTool = lastTool,
                         transcript = transcript,
+                        userTranscript = userTranscript,
                     ),
                     navController = navController,
                     onConnectChange = ::onConnectChange,

@@ -55,6 +55,7 @@ data class MainScreenData(
     val status: String,
     val lastTool: String,
     val transcript: String,
+    val userTranscript: String,
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -139,18 +140,23 @@ fun MainScreen(
                     Text(data.lastTool)
                 }
 
-                Text("Transcript: ", fontWeight = FontWeight.Bold)
-
                 val scrollState = rememberScrollState()
-                LaunchedEffect(data.transcript) {
+                LaunchedEffect(data.userTranscript, data.transcript) {
                     scrollState.animateScrollTo(scrollState.maxValue)
                 }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .weight(1f)
                         .verticalScroll(scrollState)
                 ) {
-                    Text(text = data.transcript)
+                    Column {
+                        Text("You", fontWeight = FontWeight.Bold)
+                        Text(text = data.userTranscript)
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text("Grok", fontWeight = FontWeight.Bold)
+                        Text(text = data.transcript)
+                    }
                 }
             }
             AppNavHost(
@@ -283,6 +289,7 @@ private fun MainScreenPreview(screen: Screen) {
                 isSpeakActive = false,
                 status = "Connected",
                 lastTool = "navigate_to_screen",
+                userTranscript = "Navigate to the home screen.",
                 transcript = "Transcript will appear here. Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum. Last word."
             ),
             navController = navController,

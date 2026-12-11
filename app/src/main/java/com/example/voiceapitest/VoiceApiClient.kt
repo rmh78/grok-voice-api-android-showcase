@@ -84,6 +84,9 @@ class VoiceApiClient internal constructor(
     private val _transcript = MutableStateFlow("")
     val transcript: StateFlow<String> = _transcript
 
+    private val _userTranscript = MutableStateFlow("")
+    val userTranscript: StateFlow<String> = _userTranscript
+
     val audioLevel = audioManager.audioLevel
 
     private val connectScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -189,6 +192,7 @@ class VoiceApiClient internal constructor(
         when (event) {
             ServerEvent.ConversationCreated -> {
                 logEvent(event.type, messageChars)
+                _userTranscript.value = ""
                 (socket ?: webSocket)?.let { configureSession(it) }
             }
             ServerEvent.SessionUpdated -> {
@@ -199,6 +203,7 @@ class VoiceApiClient internal constructor(
             ServerEvent.SpeechStarted -> {
                 logEvent(event.type, messageChars)
                 _status.value = "You are speaking"
+                _userTranscript.value = ""
                 audioManager.interruptPlayback()
             }
             ServerEvent.SpeechStopped -> {
@@ -223,6 +228,15 @@ class VoiceApiClient internal constructor(
             }
             is ServerEvent.ResponseAudioTranscriptDelta -> {
                 _transcript.value += event.delta
+            }
+            is ServerEvent.InputAudioTranscriptionUpdated -> {
+                _userTranscript.value = event.transcript
+            }
+            is ServerEvent.InputAudioTranscriptionCompleted -> {
+                _userTranscript.value = event.transcript
+            }
+            is ServerEvent.InputAudioTranscriptionDelta -> {
+                _userTranscript.value += event.delta
             }
             is ServerEvent.ResponseFunctionCallArgumentsDone -> {
                 Log.i(
@@ -326,6 +340,7 @@ class VoiceApiClient internal constructor(
         _isConnected.value = false
         _isSpeakActive.value = false
         _status.value = "Disconnected"
+        _userTranscript.value = ""
     }
 
     fun startSpeak() {
@@ -343,6 +358,7 @@ class VoiceApiClient internal constructor(
         _status.value = "Ready to speak"
         _lastTool.value = ""
         _transcript.value = ""
+        _userTranscript.value = ""
     }
 
     fun stopSpeak() {
