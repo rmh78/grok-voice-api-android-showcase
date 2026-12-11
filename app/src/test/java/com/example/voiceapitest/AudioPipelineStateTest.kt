@@ -75,7 +75,7 @@ class AudioPipelineStateTest {
             val heard = mutableListOf<Float>()
             while (true) {
                 val chunk = state.pollPlayback(start.epoch) ?: break
-                heard.add(chunk[0])
+                heard.add(chunk.samples[0])
             }
             assertEquals(PlaybackStep.Idle, state.continuePlayback(start.epoch))
             assertEquals(listOf(1f, 2f), heard)
@@ -91,7 +91,7 @@ class AudioPipelineStateTest {
         val state = AudioPipelineState<String, String>()
         val start = state.enqueuePlayback(floatArrayOf(1f)) as PlaybackEnqueue.Start
         assertTrue(state.enqueuePlayback(floatArrayOf(2f)) is PlaybackEnqueue.Queued)
-        assertArrayEquals(floatArrayOf(1f), state.pollPlayback(start.epoch), 0f)
+        assertArrayEquals(floatArrayOf(1f), state.pollPlayback(start.epoch)?.samples, 0f)
         assertTrue(state.installPlaybackDevice(start.epoch, "track"))
 
         val stop = state.beginStopPlayback()

@@ -27,6 +27,10 @@ internal sealed interface ServerEvent {
         override val type = "conversation.item.created"
     }
 
+    data object ResponseCreated : ServerEvent {
+        override val type = "response.created"
+    }
+
     data class ResponseAudioDelta(
         val delta: String,
     ) : ServerEvent {

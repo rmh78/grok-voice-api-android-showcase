@@ -53,6 +53,14 @@ class RealtimeProtocolTest {
     }
 
     @Test
+    fun responseCreatedIgnoresExtraFields() {
+        assertEquals(
+            ServerEvent.ResponseCreated,
+            RealtimeProtocol.parse("""{"type":"response.created","response":{"id":"resp_1"}}"""),
+        )
+    }
+
+    @Test
     fun conversationItemCreatedIgnoresExtraFields() {
         assertEquals(
             ServerEvent.ConversationItemCreated,

@@ -8,6 +8,7 @@ import android.media.MediaRecorder
 import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.sqrt
@@ -40,20 +41,42 @@ internal fun voiceCommunicationAttributes(): AudioAttributes = AudioAttributes.B
     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
     .build()
 
-class AudioStreamManager {
+internal interface AudioEngine {
+    val audioLevel: StateFlow<Float>
+
+    var onPlaybackIdle: (() -> Unit)?
+
+    fun startCapture(onAudioData: (String) -> Unit): Int
+
+    fun stopCapture()
+
+    fun isCapturing(): Boolean
+
+    fun isPlaybackActive(): Boolean
+
+    fun stopPlayback()
+
+    fun playAudio(base64Audio: String): Boolean
+
+    fun interruptPlayback()
+
+    fun openPlayback()
+}
+
+class AudioStreamManager : AudioEngine {
     private val pipeline = AudioPipelineState<AudioRecord, AudioTrack>()
     private val captureEffects = CaptureEffectSession(AndroidCaptureEffects.sources) { name, stage, error ->
         Log.w(LOG_TAG, captureEffectFailure(name, stage, error))
     }
 
-    var onPlaybackIdle: (() -> Unit)? = null
+    override var onPlaybackIdle: (() -> Unit)? = null
 
-    var audioLevel = MutableStateFlow(0f)
+    override val audioLevel: MutableStateFlow<Float> = MutableStateFlow(0f)
 
     private var notifyingIdle = false
 
     /** @return [SAMPLE_RATE] when capture is running, or 0 when RECORD_AUDIO is denied. */
-    fun startCapture(onAudioData: (String) -> Unit): Int {
+    override fun startCapture(onAudioData: (String) -> Unit): Int {
         val epoch = pipeline.beginStartCapture() ?: return SAMPLE_RATE
         val record = buildRecord()
         if (record == null) {
@@ -86,7 +109,7 @@ class AudioStreamManager {
         }
     }
 
-    fun stopCapture() {
+    override fun stopCapture() {
         val stopping = pipeline.beginStopCapture() ?: return
         if (stopping.thread === Thread.currentThread()) return
         val record = stopping.device
@@ -103,11 +126,13 @@ class AudioStreamManager {
         Log.d(LOG_TAG, "Audio capture stopped")
     }
 
-    fun isCapturing(): Boolean = pipeline.isCapturing()
+    override fun isCapturing(): Boolean = pipeline.isCapturing()
 
-    fun isPlaybackActive(): Boolean = pipeline.isPlaybackActive()
+    override fun isPlaybackActive(): Boolean = pipeline.isPlaybackActive()
 
-    fun stopPlayback() {
+    internal fun acceptsPlayback(): Boolean = pipeline.acceptsPlayback()
+
+    override fun stopPlayback() {
         val stopping = pipeline.beginStopPlayback()
         if (stopping == null) {
             releaseTrack(pipeline.takeIdlePlaybackDevice())
@@ -121,14 +146,25 @@ class AudioStreamManager {
         Log.d(LOG_TAG, "Audio playback stopped")
     }
 
-    fun playAudio(base64Audio: String) {
+    override fun interruptPlayback() {
+        val track = pipeline.interruptPlayback() ?: return
+        flushTrack(track)
+    }
+
+    override fun openPlayback() {
+        pipeline.openPlayback()
+    }
+
+    override fun playAudio(base64Audio: String): Boolean {
+        if (!acceptsPlayback()) return false
         val floatData = base64Pcm16ToFloat32(base64Audio)
-        when (val result = pipeline.enqueuePlayback(floatData)) {
+        return when (val result = pipeline.enqueuePlayback(floatData)) {
             is PlaybackEnqueue.Start -> {
                 val thread = Thread({ playLoop(result.epoch) }, "voice-playback")
                 pipeline.launchPlayback(result.epoch, thread)
             }
-            PlaybackEnqueue.Queued, PlaybackEnqueue.Rejected -> Unit
+            PlaybackEnqueue.Queued -> true
+            PlaybackEnqueue.Rejected -> false
         }
     }
 
@@ -196,15 +232,21 @@ class AudioStreamManager {
             do {
                 var failed = false
                 while (true) {
-                    val chunk = pipeline.pollPlayback(epoch) ?: break
+                    val claimed = pipeline.pollPlayback(epoch) ?: break
                     val track = ensureTrack(epoch) ?: break
-                    try {
-                        track.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING)
-                    } catch (error: IllegalStateException) {
-                        Log.w(LOG_TAG, "AudioTrack.write failed type=${error.javaClass.simpleName}")
-                        failed = true
-                        break
-                    }
+                    writeUnlessStale(
+                        stale = { pipeline.isPlaybackStale(claimed.generation) },
+                        write = {
+                            try {
+                                track.write(claimed.samples, 0, claimed.samples.size, AudioTrack.WRITE_BLOCKING)
+                            } catch (error: IllegalStateException) {
+                                Log.w(LOG_TAG, "AudioTrack.write failed type=${error.javaClass.simpleName}")
+                                failed = true
+                            }
+                        },
+                        flush = { flushTrack(track) },
+                    )
+                    if (failed) break
                 }
                 outcome = if (failed) PlaybackStep.Stopped else pipeline.continuePlayback(epoch)
             } while (outcome == PlaybackStep.Continue)
@@ -301,6 +343,14 @@ class AudioStreamManager {
         record.release()
     }
 
+    private fun flushTrack(track: AudioTrack) {
+        try {
+            flushPlaybackOutput(TrackControls(track))
+        } catch (error: IllegalStateException) {
+            Log.w(LOG_TAG, "AudioTrack.flush failed type=${error.javaClass.simpleName}")
+        }
+    }
+
     private fun releaseTrack(track: AudioTrack?) {
         if (track == null) return
         try {
@@ -309,6 +359,14 @@ class AudioStreamManager {
             Log.w(LOG_TAG, "AudioTrack.stop failed type=${error.javaClass.simpleName}")
         }
         track.release()
+    }
+
+    private class TrackControls(private val track: AudioTrack) : PlaybackOutput {
+        override fun pause() = track.pause()
+
+        override fun flush() = track.flush()
+
+        override fun play() = track.play()
     }
 
     companion object {
