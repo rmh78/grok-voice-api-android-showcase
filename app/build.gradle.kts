@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
@@ -22,18 +23,19 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-
-        val apiKey = System.getenv("XAI_API_KEY") ?: "no-api-key"
-        buildConfigField("String", "XAI_API_KEY", "\"$apiKey\"")
     }
 
     buildTypes {
+        debug {
+            buildConfigField("String", "XAI_API_KEY", javaStringLiteral(debugXaiApiKey()))
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            buildConfigField("String", "XAI_API_KEY", javaStringLiteral(""))
         }
     }
 
@@ -73,4 +75,52 @@ dependencies {
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     debugImplementation(libs.androidx.compose.ui.tooling)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
+}
+
+fun debugXaiApiKey(): String {
+    val fromFile = localXaiApiKey()?.trim()
+    if (!fromFile.isNullOrEmpty()) {
+        return fromFile
+    }
+    val fromEnv = System.getenv("XAI_API_KEY")?.let(::stripCrLf)?.trim()
+    if (!fromEnv.isNullOrEmpty()) {
+        return fromEnv
+    }
+    return ""
+}
+
+fun localXaiApiKey(): String? {
+    val propertiesFile = rootProject.file("local.properties")
+    if (!propertiesFile.isFile) {
+        return null
+    }
+    val properties = Properties()
+    propertiesFile.inputStream().use { input -> properties.load(input) }
+    val raw = properties.getProperty("XAI_API_KEY") ?: return null
+    return stripCrLf(raw)
+}
+
+fun stripCrLf(value: String): String {
+    val stripped = StringBuilder()
+    for (character in value) {
+        if (character != '\r' && character != '\n') {
+            stripped.append(character)
+        }
+    }
+    return stripped.toString()
+}
+
+fun javaStringLiteral(value: String): String {
+    val literal = StringBuilder()
+    literal.append('"')
+    for (character in value) {
+        when (character) {
+            '\\' -> literal.append('\\').append('\\')
+            '"' -> literal.append('\\').append('"')
+            '\r', '\n' -> Unit
+            else -> literal.append(character)
+        }
+    }
+    literal.append('"')
+    return literal.toString()
 }

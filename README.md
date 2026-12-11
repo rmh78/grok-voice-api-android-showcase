@@ -47,11 +47,19 @@ https://github.com/user-attachments/assets/0b63de3d-aa86-498b-8cd5-dd6bca516b18
 
 ## Installation
 
-1. Add an environment variable XAI_API_KEY with your [Grok API key](https://console.x.ai/).
+1. Add your API key as `XAI_API_KEY` in `local.properties`. See [Credentials](#credentials).
 2. Open the project in Android Studio.
 3. Start Android Emulator with enabled microphone and install the app.
 4. Toggle "Connect" button to start the Grok Voice Agent session.
 5. Toggle "Speak" button and start speaking.
+
+## Credentials
+
+A debug build reads `XAI_API_KEY` from `local.properties`. When that property is missing or blank, the build uses the `XAI_API_KEY` environment variable. When both are unset, the field is empty. The app shows a status and does not open the voice socket. Create a key in the [xAI console](https://console.x.ai/).
+
+A release build always leaves `XAI_API_KEY` empty. Mint a short-lived token on your backend. Pass that token to `BearerTokenProvider`. The backend calls `POST https://api.x.ai/v1/realtime/client_secrets` and sends the long-lived key as `Authorization: Bearer`. The body sets `expires_after.seconds`. The voice socket sends the response field `value` as `Authorization: Bearer`.
+
+`VisionApiClient` calls `/v1/chat/completions` with the debug `XAI_API_KEY` and cannot use a Realtime ephemeral token, so a release app should proxy vision calls through its backend.
 
 The accessibility service `UiTreeDumpService` can also be enabled using adb commands.
 

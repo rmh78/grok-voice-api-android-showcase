@@ -9,6 +9,9 @@ import com.example.voiceapitest.protocol.RealtimeProtocol
 import com.example.voiceapitest.protocol.ServerEvent
 import com.example.voiceapitest.protocol.ToolCallBatch
 import com.example.voiceapitest.protocol.ToolResult
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import okhttp3.OkHttpClient
@@ -22,6 +25,8 @@ import java.util.concurrent.TimeUnit
 class VoiceApiClient internal constructor(
     private val handleToolCall: (name: String, args: JSONObject, callId: String) -> Unit,
     audioFocusPlatform: AudioFocusPlatform = AudioFocusPlatform.Ignore,
+    private val bearerTokenProvider: BearerTokenProvider? = null,
+    private val debugApiKey: String = BuildConfig.XAI_API_KEY,
 ) {
     private val audioManager = AudioStreamManager()
     private val audioFocus = AudioFocusCoordinator(
@@ -73,8 +78,24 @@ class VoiceApiClient internal constructor(
 
     val audioLevel = audioManager.audioLevel
 
+    private val connectScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private val credentialConnect = CredentialConnect(
+        scope = connectScope,
+        resolve = { resolveVoiceCredential(debugApiKey, bearerTokenProvider) },
+        open = { authorizationHeader -> openSocket(authorizationHeader) },
+        onBlocked = { status ->
+            _isConnected.value = false
+            _status.value = status
+        },
+    )
+
     fun connect() {
         Log.i(LOG_TAG, "connect")
+        credentialConnect.connect()
+    }
+
+    private fun openSocket(authorizationHeader: String) {
         audioFocus.onSignal(AudioFocusSignal.SessionStarted)
 
         val client = OkHttpClient.Builder()
@@ -82,7 +103,7 @@ class VoiceApiClient internal constructor(
             .build()
         val request = Request.Builder()
             .url("wss://api.x.ai/v1/realtime?model=grok-voice-3.0")
-            .addHeader("Authorization", "Bearer ${BuildConfig.XAI_API_KEY}")
+            .addHeader("Authorization", authorizationHeader)
             .addHeader("OpenAI-Beta", "realtime=v1")
             .build()
 
@@ -183,6 +204,7 @@ class VoiceApiClient internal constructor(
 
     fun disconnect() {
         Log.i(LOG_TAG, "disconnect")
+        credentialConnect.disconnect()
         toolCallBatch.reset()
         audioManager.stopCapture()
         audioManager.stopPlayback()
