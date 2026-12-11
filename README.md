@@ -4,6 +4,8 @@ This repository contains an example **Android application** that demonstrates th
 of the **[Grok Voice Agent API](https://docs.x.ai/docs/guides/voice/agent)** using plain websocket communication.  No text-to-speech or
 speech-to-text lib is needed, as the Grok Voice Agent API uses base64 encoded voice data directly.
 
+The client uses model `grok-voice-3.0` and voice `eve`. The realtime socket is `wss://api.x.ai/v1/realtime?model=grok-voice-3.0`.
+
 ## Use cases
 
 The app uses **custom tools configuration** to let the voice model call Android functions for some use-cases:
@@ -45,13 +47,31 @@ https://github.com/user-attachments/assets/0b63de3d-aa86-498b-8cd5-dd6bca516b18
 |------------------------------------------|------------------------------------------|
 | <img src="screenshot1.png" width="400"/> | <img src="screenshot2.png" width="400"/> |
 
+## Platform
+
+`app/build.gradle.kts` sets `minSdk` to 24, `targetSdk` to 36, and `compileSdk` to 37 with minor API level 1. `gradle/libs.versions.toml` sets Android Gradle Plugin 9.5.3 and Kotlin 2.5.0. `gradle/wrapper/gradle-wrapper.properties` sets Gradle 9.9.3.
+
 ## Installation
 
 1. Add your API key as `XAI_API_KEY` in `local.properties`. See [Credentials](#credentials).
 2. Open the project in Android Studio.
-3. Start Android Emulator with enabled microphone and install the app.
+3. Start an Android emulator with the microphone enabled and install the app. The emulator microphone is flaky. See [issue #1](https://github.com/rmh78/grok-voice-api-android-showcase/issues/1).
 4. Toggle "Connect" button to start the Grok Voice Agent session.
 5. Toggle "Speak" button and start speaking.
+
+## Build and test
+
+Build the debug APK, run unit tests, and run lint.
+
+```
+./gradlew assembleDebug testDebugUnitTest lint
+```
+
+Run the Compose UI tests on a connected device or emulator. The tests stay on the device and leave `XAI_API_KEY` unread.
+
+```
+./gradlew connectedDebugAndroidTest
+```
 
 ## Credentials
 
