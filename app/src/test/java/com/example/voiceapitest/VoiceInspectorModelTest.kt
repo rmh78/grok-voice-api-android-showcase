@@ -70,6 +70,11 @@ class VoiceInspectorModelTest {
         assertEquals(0, activeMeterBars(Float.NaN, 18))
         assertEquals(0, activeMeterBars(0.5f, 0))
         assertEquals(0, activeMeterBars(1f, -4))
+        assertEquals(0f, clampedMeterLevel(Float.NaN), 0f)
+        assertEquals(0f, clampedMeterLevel(Float.NEGATIVE_INFINITY), 0f)
+        assertEquals(1f, clampedMeterLevel(Float.POSITIVE_INFINITY), 0f)
+        assertEquals(0f, clampedMeterLevel(-0.2f), 0f)
+        assertEquals(1f, clampedMeterLevel(1.4f), 0f)
     }
 
     @Test

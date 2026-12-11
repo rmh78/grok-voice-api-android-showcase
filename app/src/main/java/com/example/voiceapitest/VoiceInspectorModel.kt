@@ -61,9 +61,14 @@ internal fun transcriptHint(role: TranscriptRole, live: InspectorLiveState): Str
     }
 }
 
+internal fun clampedMeterLevel(level: Float): Float {
+    if (level.isNaN()) return 0f
+    return level.coerceIn(0f, 1f)
+}
+
 private fun meterSpan(level: Float, barCount: Int): Float {
-    if (barCount <= 0 || level.isNaN()) return 0f
-    return level.coerceIn(0f, 1f) * barCount.toFloat()
+    if (barCount <= 0) return 0f
+    return clampedMeterLevel(level) * barCount.toFloat()
 }
 
 private fun statusLine(status: String, match: MatchResult): InspectorStatusLine {

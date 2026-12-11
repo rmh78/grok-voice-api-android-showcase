@@ -6,7 +6,6 @@ import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -409,6 +408,7 @@ private fun VoiceInspector(
     val statusLine = inspectorStatusLine(data.status)
     val scrollState = rememberScrollState()
     LaunchedEffect(data.userTranscript, data.transcript) {
+        if (data.userTranscript.isBlank() && data.transcript.isBlank()) return@LaunchedEffect
         snapshotFlow { scrollState.maxValue }.collect { max ->
             scrollState.scrollTo(max)
         }
@@ -416,25 +416,40 @@ private fun VoiceInspector(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         InspectorHeader(live = live)
-        InspectorControls(
-            data = data,
-            onConnectChange = onConnectChange,
-            onSpeakChange = onSpeakChange,
-        )
-        InspectorStatusRow(line = statusLine)
-        SegmentedAudioMeter(level = data.audioLevel, live = live)
-        LastToolLine(lastTool = data.lastTool)
-        TranscriptStream(
-            userTranscript = data.userTranscript,
-            transcript = data.transcript,
-            live = live,
-            scrollState = scrollState,
-            modifier = Modifier.weight(1f),
-        )
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(scrollState),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            InspectorControls(
+                data = data,
+                onConnectChange = onConnectChange,
+                onSpeakChange = onSpeakChange,
+            )
+            SegmentedAudioMeter(level = data.audioLevel, live = live)
+            InspectorStatusRow(line = statusLine)
+            LastToolLine(lastTool = data.lastTool)
+            TranscriptCard(
+                role = "You",
+                text = data.userTranscript,
+                hint = transcriptHint(TranscriptRole.You, live),
+                container = MaterialTheme.colorScheme.secondaryContainer,
+                labelColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+            TranscriptCard(
+                role = "Grok",
+                text = data.transcript,
+                hint = transcriptHint(TranscriptRole.Grok, live),
+                container = MaterialTheme.colorScheme.primaryContainer,
+                labelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            )
+        }
     }
 }
 
@@ -562,15 +577,19 @@ private fun SessionBadge(badge: String) {
 @Composable
 private fun SegmentedAudioMeter(level: Float, live: InspectorLiveState) {
     val listening = live == InspectorLiveState.Listening
+    val meterLevel = if (listening) clampedMeterLevel(level) else 0f
     val animated by animateFloatAsState(
-        targetValue = if (listening && level.isFinite()) level.coerceIn(0f, 1f) else 0f,
+        targetValue = meterLevel,
         animationSpec = tween(durationMillis = 80),
         label = "inspectorMeter",
     )
+    val litBars = activeMeterBars(animated, InspectorMeterBarCount)
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .semantics { contentDescription = "Audio level" },
+            .semantics {
+                contentDescription = "Audio level, $litBars of $InspectorMeterBarCount bars"
+            },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -649,37 +668,6 @@ private fun LastToolLine(lastTool: String) {
             } else {
                 MaterialTheme.colorScheme.onSurface
             },
-        )
-    }
-}
-
-@Composable
-private fun TranscriptStream(
-    userTranscript: String,
-    transcript: String,
-    live: InspectorLiveState,
-    scrollState: ScrollState,
-    modifier: Modifier = Modifier,
-) {
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .verticalScroll(scrollState),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        TranscriptCard(
-            role = "You",
-            text = userTranscript,
-            hint = transcriptHint(TranscriptRole.You, live),
-            container = MaterialTheme.colorScheme.secondaryContainer,
-            labelColor = MaterialTheme.colorScheme.onSecondaryContainer,
-        )
-        TranscriptCard(
-            role = "Grok",
-            text = transcript,
-            hint = transcriptHint(TranscriptRole.Grok, live),
-            container = MaterialTheme.colorScheme.primaryContainer,
-            labelColor = MaterialTheme.colorScheme.onPrimaryContainer,
         )
     }
 }
