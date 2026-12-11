@@ -3,12 +3,15 @@ package com.example.voiceapitest
 import android.annotation.SuppressLint
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivity
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -24,6 +27,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -40,6 +44,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,8 +53,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.tooling.preview.PreviewParameter
 import androidx.compose.ui.tooling.preview.PreviewParameterProvider
@@ -89,7 +95,7 @@ private val StudioTabs = listOf(
 )
 
 private val StudioCardShape = RoundedCornerShape(24.dp)
-private val StudioMeterTrackWidth = 200.dp
+private val TranscriptCardShape = RoundedCornerShape(16.dp)
 
 @Composable
 fun MainScreen(
@@ -264,6 +270,14 @@ private fun ConnectionPill(isConnected: Boolean) {
     } else {
         MaterialTheme.colorScheme.onSurfaceVariant
     }
+    StudioStatusPill(
+        label = if (isConnected) "Connected" else "Disconnected",
+        accent = accent,
+    )
+}
+
+@Composable
+private fun StudioStatusPill(label: String, accent: Color) {
     Surface(
         shape = CircleShape,
         color = accent.copy(alpha = 0.14f),
@@ -281,9 +295,10 @@ private fun ConnectionPill(isConnected: Boolean) {
             )
             Spacer(modifier = Modifier.width(6.dp))
             Text(
-                text = if (isConnected) "Connected" else "Disconnected",
+                text = label,
                 style = MaterialTheme.typography.labelMedium,
                 color = accent,
+                maxLines = 1,
             )
         }
     }
@@ -386,74 +401,306 @@ private fun VoiceInspector(
     onConnectChange: (Boolean) -> Unit,
     onSpeakChange: (Boolean) -> Unit,
 ) {
+    val live = inspectorLiveState(
+        isConnected = data.isConnected,
+        isSpeakActive = data.isSpeakActive,
+    )
+    val statusLine = inspectorStatusLine(data.status)
     val scrollState = rememberScrollState()
     LaunchedEffect(data.userTranscript, data.transcript) {
-        scrollState.animateScrollTo(scrollState.maxValue)
+        if (data.userTranscript.isBlank() && data.transcript.isBlank()) return@LaunchedEffect
+        snapshotFlow { scrollState.maxValue }.collect { max ->
+            scrollState.scrollTo(max)
+        }
     }
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(scrollState)
-            .padding(16.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Connect")
-            Switch(
-                checked = data.isConnected,
-                onCheckedChange = onConnectChange,
+        InspectorHeader(live = live)
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(scrollState),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            InspectorControls(
+                data = data,
+                onConnectChange = onConnectChange,
+                onSpeakChange = onSpeakChange,
             )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = "Speak",
-                color = if (data.isConnected) {
-                    MaterialTheme.colorScheme.onSurface
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
+            SegmentedAudioMeter(level = data.audioLevel, live = live)
+            InspectorStatusRow(line = statusLine)
+            LastToolLine(lastTool = data.lastTool)
+            TranscriptCard(
+                role = "You",
+                text = data.userTranscript,
+                hint = transcriptHint(TranscriptRole.You, live),
+                container = MaterialTheme.colorScheme.secondaryContainer,
+                labelColor = MaterialTheme.colorScheme.onSecondaryContainer,
             )
-            Switch(
-                enabled = data.isConnected,
-                checked = data.isSpeakActive,
-                onCheckedChange = onSpeakChange,
+            TranscriptCard(
+                role = "Grok",
+                text = data.transcript,
+                hint = transcriptHint(TranscriptRole.Grok, live),
+                container = MaterialTheme.colorScheme.primaryContainer,
+                labelColor = MaterialTheme.colorScheme.onPrimaryContainer,
             )
         }
-        InspectorLine(label = "Status: ", value = data.status)
-        AudioLevelMeter(level = data.audioLevel)
-        InspectorLine(label = "Last tool: ", value = data.lastTool)
-        Spacer(modifier = Modifier.height(8.dp))
-        Text("You", fontWeight = FontWeight.SemiBold)
-        Text(text = data.userTranscript)
-        Spacer(modifier = Modifier.height(8.dp))
-        Text("Grok", fontWeight = FontWeight.SemiBold)
-        Text(text = data.transcript)
     }
 }
 
 @Composable
-private fun InspectorLine(label: String, value: String) {
-    Row {
-        Text(text = label, fontWeight = FontWeight.SemiBold)
-        Text(text = value)
+private fun InspectorHeader(live: InspectorLiveState) {
+    val accent = when (live) {
+        InspectorLiveState.Listening -> MaterialTheme.colorScheme.primary
+        InspectorLiveState.Muted -> MaterialTheme.colorScheme.tertiary
+        InspectorLiveState.Disconnected -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = "Voice Inspector",
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        StudioStatusPill(label = live.label, accent = accent)
     }
 }
 
 @Composable
-private fun AudioLevelMeter(level: Float) {
+private fun InspectorControls(
+    data: MainScreenData,
+    onConnectChange: (Boolean) -> Unit,
+    onSpeakChange: (Boolean) -> Unit,
+) {
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        InspectorSwitch(
+            label = "Connect",
+            checked = data.isConnected,
+            labelColor = MaterialTheme.colorScheme.onSurface,
+            onCheckedChange = onConnectChange,
+        )
+        InspectorSwitch(
+            label = "Speak",
+            checked = data.isSpeakActive,
+            enabled = data.isConnected,
+            labelColor = if (data.isConnected) {
+                MaterialTheme.colorScheme.onSurface
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            onCheckedChange = onSpeakChange,
+        )
+    }
+}
+
+@Composable
+private fun InspectorSwitch(
+    label: String,
+    checked: Boolean,
+    labelColor: Color,
+    enabled: Boolean = true,
+    onCheckedChange: (Boolean) -> Unit,
+) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(text = "Audio Level: ", fontWeight = FontWeight.SemiBold)
-        Box(
+        Text(
+            text = label,
+            color = labelColor,
+            maxLines = 1,
+            style = MaterialTheme.typography.labelLarge,
+        )
+        Switch(
+            enabled = enabled,
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+        )
+    }
+}
+
+@Composable
+private fun InspectorStatusRow(line: InspectorStatusLine) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = line.message,
+            modifier = Modifier.weight(1f),
+            minLines = 1,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        if (line.sessionBadge != null) {
+            SessionBadge(badge = line.sessionBadge)
+        }
+    }
+}
+
+@Composable
+private fun SessionBadge(badge: String) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Text(
+            text = badge,
             modifier = Modifier
-                .padding(vertical = 6.dp)
-                .width(StudioMeterTrackWidth)
-                .height(10.dp)
-                .clip(RoundedCornerShape(4.dp))
-                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                .widthIn(max = 160.dp)
+                .padding(horizontal = 8.dp, vertical = 3.dp),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.labelSmall,
+            fontFamily = FontFamily.Monospace,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun SegmentedAudioMeter(level: Float, live: InspectorLiveState) {
+    val listening = live == InspectorLiveState.Listening
+    val meterLevel = if (listening) clampedMeterLevel(level) else 0f
+    val animated by animateFloatAsState(
+        targetValue = meterLevel,
+        animationSpec = tween(durationMillis = 80),
+        label = "inspectorMeter",
+    )
+    val litBars = activeMeterBars(animated, InspectorMeterBarCount)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics {
+                contentDescription = "Audio level, $litBars of $InspectorMeterBarCount bars"
+            },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = "Level",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+        )
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .height(22.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            verticalAlignment = Alignment.Bottom,
         ) {
+            repeat(InspectorMeterBarCount) { index ->
+                MeterBar(
+                    fill = meterBarFill(animated, index, InspectorMeterBarCount),
+                    lit = listening,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RowScope.MeterBar(fill: Float, lit: Boolean) {
+    val track = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (lit) 0.2f else 0.12f)
+    val ink = if (lit) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+    }
+    Box(
+        modifier = Modifier
+            .weight(1f)
+            .fillMaxHeight()
+            .clip(RoundedCornerShape(2.dp))
+            .background(track),
+        contentAlignment = Alignment.BottomCenter,
+    ) {
+        if (fill > 0f) {
             Box(
                 modifier = Modifier
-                    .fillMaxHeight()
-                    .width(StudioMeterTrackWidth * level.coerceIn(0f, 1f))
-                    .background(MaterialTheme.colorScheme.primary),
+                    .fillMaxWidth()
+                    .fillMaxHeight(fill)
+                    .background(ink),
+            )
+        }
+    }
+}
+
+@Composable
+private fun LastToolLine(lastTool: String) {
+    val blank = lastTool.isBlank()
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = "Last tool",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+        )
+        Text(
+            text = if (blank) "None" else lastTool,
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (blank) {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
+        )
+    }
+}
+
+@Composable
+private fun TranscriptCard(
+    role: String,
+    text: String,
+    hint: String,
+    container: Color,
+    labelColor: Color,
+) {
+    val showingHint = text.isBlank()
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = TranscriptCardShape,
+        color = container,
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Text(
+                text = role,
+                style = MaterialTheme.typography.labelMedium,
+                color = labelColor,
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = if (showingHint) hint else text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (showingHint) {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
             )
         }
     }
@@ -568,11 +815,11 @@ private fun MainScreenPreview(screen: Screen) {
         val navController: NavHostController = rememberNavController()
         MainScreen(
             data = MainScreenData(
-                audioLevel = 0.5f,
+                audioLevel = 0.62f,
                 buttonsEnabled = true,
-                isConnected = false,
-                isSpeakActive = false,
-                status = "Connected",
+                isConnected = true,
+                isSpeakActive = true,
+                status = "Ready to speak \u00B7 session a3f9c2d1",
                 lastTool = "navigate_to_screen",
                 userTranscript = "Navigate to the home screen.",
                 transcript = "Transcript will appear here. Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum. Last word.",
