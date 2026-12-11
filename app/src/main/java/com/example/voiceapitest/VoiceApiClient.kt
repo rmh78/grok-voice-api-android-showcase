@@ -115,6 +115,7 @@ class VoiceApiClient internal constructor(
 
     fun connect() {
         micIntent = MicIntent.Listen
+        _lastTool.value = ""
         Log.i(LOG_TAG, "connect")
         voiceLog.start(SAMPLE_RATE)
         credentialConnect.connect()
@@ -232,6 +233,7 @@ class VoiceApiClient internal constructor(
             ServerEvent.ConversationCreated -> {
                 logEvent(event.type, messageChars)
                 _userTranscript.value = ""
+                _lastTool.value = ""
                 (socket ?: webSocket)?.let { configureSession(it) }
             }
             ServerEvent.SessionUpdated -> {
@@ -418,6 +420,7 @@ class VoiceApiClient internal constructor(
         _isSpeakActive.value = false
         publishStatus("Disconnected")
         _userTranscript.value = ""
+        _lastTool.value = ""
     }
 
     fun startSpeak() {
@@ -458,7 +461,6 @@ class VoiceApiClient internal constructor(
         audioFocus.onSignal(AudioFocusSignal.CaptureStarted)
         _isSpeakActive.value = true
         publishStatus("Ready to speak")
-        _lastTool.value = ""
         _transcript.value = ""
         _userTranscript.value = ""
     }

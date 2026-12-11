@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -21,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -36,7 +36,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -120,7 +119,7 @@ fun MainScreen(
             .studioSafePadding()
             .padding(12.dp),
     ) {
-        StudioTopBar(isConnected = data.isConnected)
+        StudioTopBar()
         Spacer(modifier = Modifier.height(12.dp))
         when (mode) {
             StudioSplitLayoutMode.Vertical -> VerticalStudioSplit(
@@ -248,31 +247,11 @@ private fun StagePane(
 }
 
 @Composable
-private fun StudioTopBar(isConnected: Boolean) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(
-            text = "Grok Voice",
-            style = MaterialTheme.typography.titleLarge,
-            color = MaterialTheme.colorScheme.onSurface,
-        )
-        ConnectionPill(isConnected = isConnected)
-    }
-}
-
-@Composable
-private fun ConnectionPill(isConnected: Boolean) {
-    val accent = if (isConnected) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    StudioStatusPill(
-        label = if (isConnected) "Connected" else "Disconnected",
-        accent = accent,
+private fun StudioTopBar() {
+    Text(
+        text = "Grok Voice",
+        style = MaterialTheme.typography.titleLarge,
+        color = MaterialTheme.colorScheme.onSurface,
     )
 }
 
@@ -433,7 +412,9 @@ private fun VoiceInspector(
                 onSpeakChange = onSpeakChange,
             )
             SegmentedAudioMeter(level = data.audioLevel, live = live)
-            InspectorStatusRow(line = statusLine)
+            inspectorStatusDisplay(live, statusLine)?.let { display ->
+                InspectorStatusRow(display = display)
+            }
             LastToolLine(lastTool = data.lastTool)
             TranscriptCard(
                 role = "You",
@@ -483,72 +464,116 @@ private fun InspectorControls(
     onConnectChange: (Boolean) -> Unit,
     onSpeakChange: (Boolean) -> Unit,
 ) {
-    FlowRow(
+    val session = inspectorSessionPill(data.isConnected)
+    val mic = inspectorMicPill(data.isConnected, data.isSpeakActive)
+    Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        InspectorSwitch(
-            label = "Connect",
-            checked = data.isConnected,
-            labelColor = MaterialTheme.colorScheme.onSurface,
-            onCheckedChange = onConnectChange,
+        InspectorPillButton(
+            pill = session,
+            modifier = Modifier.weight(1f),
+            onClick = { onConnectChange(!data.isConnected) },
         )
-        InspectorSwitch(
-            label = "Speak",
-            checked = data.isSpeakActive,
-            enabled = data.isConnected,
-            labelColor = if (data.isConnected) {
-                MaterialTheme.colorScheme.onSurface
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            },
-            onCheckedChange = onSpeakChange,
+        InspectorPillButton(
+            pill = mic,
+            modifier = Modifier.weight(1f),
+            onClick = { onSpeakChange(!data.isSpeakActive) },
         )
     }
 }
 
 @Composable
-private fun InspectorSwitch(
-    label: String,
-    checked: Boolean,
-    labelColor: Color,
-    enabled: Boolean = true,
-    onCheckedChange: (Boolean) -> Unit,
+private fun InspectorPillButton(
+    pill: InspectorPill,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
 ) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            text = label,
-            color = labelColor,
-            maxLines = 1,
-            style = MaterialTheme.typography.labelLarge,
-        )
-        Switch(
-            enabled = enabled,
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-        )
+    val scheme = MaterialTheme.colorScheme
+    val container: Color
+    val content: Color
+    val border: BorderStroke?
+    when (pill.emphasis) {
+        InspectorPillEmphasis.Primary -> {
+            container = scheme.primary
+            content = scheme.onPrimary
+            border = null
+        }
+        InspectorPillEmphasis.Accent -> {
+            container = scheme.primaryContainer
+            content = scheme.onPrimaryContainer
+            border = BorderStroke(1.dp, scheme.primary.copy(alpha = 0.45f))
+        }
+        InspectorPillEmphasis.Tonal -> {
+            container = scheme.surfaceContainerLowest
+            content = scheme.onSurface
+            border = BorderStroke(1.dp, scheme.outlineVariant)
+        }
+    }
+    val shownContainer = if (pill.enabled) {
+        container
+    } else {
+        scheme.surfaceContainerLowest.copy(alpha = 0.5f)
+    }
+    val shownContent = if (pill.enabled) {
+        content
+    } else {
+        scheme.onSurfaceVariant.copy(alpha = 0.45f)
+    }
+    val shownBorder = if (pill.enabled) {
+        border
+    } else {
+        BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.45f))
+    }
+    Surface(
+        onClick = onClick,
+        enabled = pill.enabled,
+        modifier = modifier.heightIn(min = 48.dp),
+        shape = CircleShape,
+        color = shownContainer,
+        contentColor = shownContent,
+        border = shownBorder,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 12.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = pill.label,
+                modifier = Modifier.fillMaxWidth(),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+                style = MaterialTheme.typography.labelLarge,
+            )
+        }
     }
 }
 
 @Composable
-private fun InspectorStatusRow(line: InspectorStatusLine) {
+private fun InspectorStatusRow(display: InspectorStatusDisplay) {
+    val badgeOnly = display.message == null
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = if (badgeOnly) Arrangement.End else Arrangement.spacedBy(8.dp),
     ) {
-        Text(
-            text = line.message,
-            modifier = Modifier.weight(1f),
-            minLines = 1,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurface,
-        )
-        if (line.sessionBadge != null) {
-            SessionBadge(badge = line.sessionBadge)
+        if (display.message != null) {
+            Text(
+                text = display.message,
+                modifier = Modifier.weight(1f),
+                minLines = 1,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+        if (display.sessionBadge != null) {
+            SessionBadge(badge = display.sessionBadge)
         }
     }
 }
@@ -645,30 +670,38 @@ private fun RowScope.MeterBar(fill: Float, lit: Boolean) {
 
 @Composable
 private fun LastToolLine(lastTool: String) {
-    val blank = lastTool.isBlank()
-    Row(
+    val pill = lastToolPill(lastTool)
+    Surface(
         modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
-        Text(
-            text = "Last tool",
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-        )
-        Text(
-            text = if (blank) "None" else lastTool,
-            modifier = Modifier.weight(1f),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            style = MaterialTheme.typography.bodySmall,
-            color = if (blank) {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            } else {
-                MaterialTheme.colorScheme.onSurface
-            },
-        )
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "Last tool",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+            )
+            Text(
+                text = pill.text,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = if (pill.present) FontFamily.Monospace else FontFamily.Default,
+                color = if (pill.present) {
+                    MaterialTheme.colorScheme.onSurface
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            )
+        }
     }
 }
 

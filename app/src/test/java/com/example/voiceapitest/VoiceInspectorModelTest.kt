@@ -106,6 +106,67 @@ class VoiceInspectorModelTest {
     }
 
     @Test
+    fun disconnectedStatusDropsTheRepeatedWord() {
+        assertEquals(
+            null,
+            inspectorStatusDisplay(
+                InspectorLiveState.Disconnected,
+                inspectorStatusLine("Disconnected"),
+            ),
+        )
+        assertEquals(
+            null,
+            inspectorStatusDisplay(
+                InspectorLiveState.Disconnected,
+                inspectorStatusLine("disconnected"),
+            ),
+        )
+    }
+
+    @Test
+    fun disconnectedStatusKeepsTheSessionBadge() {
+        assertEquals(
+            InspectorStatusDisplay(message = null, sessionBadge = "session b45c68ce"),
+            inspectorStatusDisplay(
+                InspectorLiveState.Disconnected,
+                inspectorStatusLine(voiceStatus("Disconnected", "b45c68ce")),
+            ),
+        )
+    }
+
+    @Test
+    fun realStatusMessagesStayVisible() {
+        assertEquals(
+            InspectorStatusDisplay(message = "Ready to speak", sessionBadge = "session b45c68ce"),
+            inspectorStatusDisplay(
+                InspectorLiveState.Listening,
+                inspectorStatusLine(voiceStatus("Ready to speak", "b45c68ce")),
+            ),
+        )
+        assertEquals(
+            InspectorStatusDisplay(message = "Connecting\u2026", sessionBadge = null),
+            inspectorStatusDisplay(
+                InspectorLiveState.Disconnected,
+                inspectorStatusLine("Connecting\u2026"),
+            ),
+        )
+        assertEquals(
+            InspectorStatusDisplay(message = "rate limit", sessionBadge = "session b45c68ce"),
+            inspectorStatusDisplay(
+                InspectorLiveState.Disconnected,
+                inspectorStatusLine(voiceError("rate limit", "b45c68ce")),
+            ),
+        )
+        assertEquals(
+            InspectorStatusDisplay(message = "Disconnected", sessionBadge = null),
+            inspectorStatusDisplay(
+                InspectorLiveState.Muted,
+                inspectorStatusLine("Disconnected"),
+            ),
+        )
+    }
+
+    @Test
     fun releaseStatusHasNoSessionBadge() {
         assertEquals(
             InspectorStatusLine(message = "Disconnected", sessionBadge = null),
@@ -138,6 +199,76 @@ class VoiceInspectorModelTest {
         assertEquals(
             "Say something to navigate or analyze the screen\u2026",
             transcriptHint(TranscriptRole.You, InspectorLiveState.Listening),
+        )
+    }
+
+    @Test
+    fun sessionPillConnectsUntilTheSessionIsUp() {
+        assertEquals(
+            InspectorPill(
+                label = "Connect",
+                enabled = true,
+                emphasis = InspectorPillEmphasis.Primary,
+            ),
+            inspectorSessionPill(isConnected = false),
+        )
+        assertEquals(
+            InspectorPill(
+                label = "Disconnect",
+                enabled = true,
+                emphasis = InspectorPillEmphasis.Tonal,
+            ),
+            inspectorSessionPill(isConnected = true),
+        )
+    }
+
+    @Test
+    fun micPillMutesWhileListeningAndUnmutesWhileQuiet() {
+        assertEquals(
+            InspectorPill(
+                label = "Mute",
+                enabled = true,
+                emphasis = InspectorPillEmphasis.Tonal,
+            ),
+            inspectorMicPill(isConnected = true, isSpeakActive = true),
+        )
+        assertEquals(
+            InspectorPill(
+                label = "Unmute",
+                enabled = true,
+                emphasis = InspectorPillEmphasis.Accent,
+            ),
+            inspectorMicPill(isConnected = true, isSpeakActive = false),
+        )
+    }
+
+    @Test
+    fun micPillStaysDisabledUntilConnected() {
+        assertEquals(
+            InspectorPill(
+                label = "Unmute",
+                enabled = false,
+                emphasis = InspectorPillEmphasis.Tonal,
+            ),
+            inspectorMicPill(isConnected = false, isSpeakActive = false),
+        )
+        assertEquals(
+            InspectorPill(
+                label = "Mute",
+                enabled = false,
+                emphasis = InspectorPillEmphasis.Tonal,
+            ),
+            inspectorMicPill(isConnected = false, isSpeakActive = true),
+        )
+    }
+
+    @Test
+    fun lastToolPillShowsNoneUntilANameExists() {
+        assertEquals(LastToolPill(text = "None", present = false), lastToolPill(""))
+        assertEquals(LastToolPill(text = "None", present = false), lastToolPill("   "))
+        assertEquals(
+            LastToolPill(text = "navigate_to_screen", present = true),
+            lastToolPill("navigate_to_screen"),
         )
     }
 }
