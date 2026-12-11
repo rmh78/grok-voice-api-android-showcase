@@ -300,12 +300,15 @@ class VoiceSessionLoggerTest {
         assertFalse(text.contains("response.output_audio.delta"))
         assertFalse(text.contains("response.audio.delta"))
         assertFalse(text.contains("You are a voice assistance"))
+        assertFalse(text.contains("Begrüße"))
         val written = lines(logFile(dir))
         val kinds = written.map { it.string("kind") }
+        val clients = written.filter { it.string("kind") == "client" }
         assertEquals(
-            listOf("session.update"),
-            written.filter { it.string("kind") == "client" }.map { it.string("type") },
+            listOf("session.update", "response.create"),
+            clients.map { it.string("type") },
         )
+        assertTrue(clients[1].longValue("instructions_chars") > 0)
         assertTrue(kinds.contains("ws.connecting"))
         assertTrue(kinds.contains("audio.out.first"))
         assertTrue(kinds.contains("audio.out"))

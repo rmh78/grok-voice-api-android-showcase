@@ -87,6 +87,9 @@ class VoiceApiClient internal constructor(
     @Volatile
     private var micIntent = MicIntent.Listen
 
+    @Volatile
+    private var greetingSent = false
+
     private val _status = MutableStateFlow("")
     val status: StateFlow<String> = _status
 
@@ -114,6 +117,7 @@ class VoiceApiClient internal constructor(
     )
 
     fun connect() {
+        greetingSent = false
         micIntent = MicIntent.Listen
         _lastTool.value = ""
         Log.i(LOG_TAG, "connect")
@@ -231,6 +235,7 @@ class VoiceApiClient internal constructor(
         }
         when (event) {
             ServerEvent.ConversationCreated -> {
+                greetingSent = false
                 logEvent(event.type, messageChars)
                 _userTranscript.value = ""
                 _lastTool.value = ""
@@ -241,6 +246,16 @@ class VoiceApiClient internal constructor(
                 _isConnected.value = true
                 publishStatus("Connected")
                 ensureListening()
+                if (!greetingSent) {
+                    val target = socket ?: webSocket
+                    if (target != null && isCurrent(target)) {
+                        greetingSent = true
+                        sendClient(
+                            target,
+                            ClientEvent.ResponseCreate(instructions = GREETING_INSTRUCTIONS),
+                        )
+                    }
+                }
             }
             ServerEvent.SpeechStarted -> {
                 logEvent(event.type, messageChars)
@@ -416,6 +431,7 @@ class VoiceApiClient internal constructor(
         }
         voiceLog.stop(by, underruns)
         close?.close(1000, CLOSE_REASON)
+        greetingSent = false
         _isConnected.value = false
         _isSpeakActive.value = false
         publishStatus("Disconnected")
@@ -529,6 +545,10 @@ class VoiceApiClient internal constructor(
     companion object {
         private const val LOG_TAG = "VoiceApiClient"
         private const val CLOSE_REASON = "Voice Agent deactivated"
+        private const val GREETING_INSTRUCTIONS =
+            "Begrüße den Nutzer einmal in einem kurzen, natürlichen deutschen Satz als Sprachassistent im Auto. " +
+                "Erwähne kurz, dass du Bildschirme wechseln oder den aktuellen Bildschirm analysieren kannst. " +
+                "Stelle keine Rückfragen."
     }
 }
 
