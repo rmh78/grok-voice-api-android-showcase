@@ -59,6 +59,8 @@ A debug build reads `XAI_API_KEY` from `local.properties`. When that property is
 
 A release build always leaves `XAI_API_KEY` empty. Mint a short-lived token on your backend. Pass that token to `BearerTokenProvider`. The backend calls `POST https://api.x.ai/v1/realtime/client_secrets` and sends the long-lived key as `Authorization: Bearer`. The body sets `expires_after.seconds`. The voice socket sends the response field `value` as `Authorization: Bearer`.
 
+`VisionApiClient` calls `/v1/chat/completions` with the debug `XAI_API_KEY` and cannot use a Realtime ephemeral token, so a release app should proxy vision calls through its backend.
+
 The accessibility service `UiTreeDumpService` can also be enabled using adb commands.
 
 ```
