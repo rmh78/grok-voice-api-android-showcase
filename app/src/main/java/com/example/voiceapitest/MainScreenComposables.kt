@@ -119,7 +119,7 @@ fun MainScreen(
             .studioSafePadding()
             .padding(12.dp),
     ) {
-        StudioTopBar(isConnected = data.isConnected)
+        StudioTopBar()
         Spacer(modifier = Modifier.height(12.dp))
         when (mode) {
             StudioSplitLayoutMode.Vertical -> VerticalStudioSplit(
@@ -247,31 +247,11 @@ private fun StagePane(
 }
 
 @Composable
-private fun StudioTopBar(isConnected: Boolean) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(
-            text = "Grok Voice",
-            style = MaterialTheme.typography.titleLarge,
-            color = MaterialTheme.colorScheme.onSurface,
-        )
-        ConnectionPill(isConnected = isConnected)
-    }
-}
-
-@Composable
-private fun ConnectionPill(isConnected: Boolean) {
-    val accent = if (isConnected) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    StudioStatusPill(
-        label = if (isConnected) "Connected" else "Disconnected",
-        accent = accent,
+private fun StudioTopBar() {
+    Text(
+        text = "Grok Voice",
+        style = MaterialTheme.typography.titleLarge,
+        color = MaterialTheme.colorScheme.onSurface,
     )
 }
 
@@ -432,7 +412,9 @@ private fun VoiceInspector(
                 onSpeakChange = onSpeakChange,
             )
             SegmentedAudioMeter(level = data.audioLevel, live = live)
-            InspectorStatusRow(line = statusLine)
+            inspectorStatusDisplay(live, statusLine)?.let { display ->
+                InspectorStatusRow(display = display)
+            }
             LastToolLine(lastTool = data.lastTool)
             TranscriptCard(
                 role = "You",
@@ -572,23 +554,26 @@ private fun InspectorPillButton(
 }
 
 @Composable
-private fun InspectorStatusRow(line: InspectorStatusLine) {
+private fun InspectorStatusRow(display: InspectorStatusDisplay) {
+    val badgeOnly = display.message == null
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = if (badgeOnly) Arrangement.End else Arrangement.spacedBy(8.dp),
     ) {
-        Text(
-            text = line.message,
-            modifier = Modifier.weight(1f),
-            minLines = 1,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurface,
-        )
-        if (line.sessionBadge != null) {
-            SessionBadge(badge = line.sessionBadge)
+        if (display.message != null) {
+            Text(
+                text = display.message,
+                modifier = Modifier.weight(1f),
+                minLines = 1,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+        if (display.sessionBadge != null) {
+            SessionBadge(badge = display.sessionBadge)
         }
     }
 }

@@ -106,6 +106,67 @@ class VoiceInspectorModelTest {
     }
 
     @Test
+    fun disconnectedStatusDropsTheRepeatedWord() {
+        assertEquals(
+            null,
+            inspectorStatusDisplay(
+                InspectorLiveState.Disconnected,
+                inspectorStatusLine("Disconnected"),
+            ),
+        )
+        assertEquals(
+            null,
+            inspectorStatusDisplay(
+                InspectorLiveState.Disconnected,
+                inspectorStatusLine("disconnected"),
+            ),
+        )
+    }
+
+    @Test
+    fun disconnectedStatusKeepsTheSessionBadge() {
+        assertEquals(
+            InspectorStatusDisplay(message = null, sessionBadge = "session b45c68ce"),
+            inspectorStatusDisplay(
+                InspectorLiveState.Disconnected,
+                inspectorStatusLine(voiceStatus("Disconnected", "b45c68ce")),
+            ),
+        )
+    }
+
+    @Test
+    fun realStatusMessagesStayVisible() {
+        assertEquals(
+            InspectorStatusDisplay(message = "Ready to speak", sessionBadge = "session b45c68ce"),
+            inspectorStatusDisplay(
+                InspectorLiveState.Listening,
+                inspectorStatusLine(voiceStatus("Ready to speak", "b45c68ce")),
+            ),
+        )
+        assertEquals(
+            InspectorStatusDisplay(message = "Connecting\u2026", sessionBadge = null),
+            inspectorStatusDisplay(
+                InspectorLiveState.Disconnected,
+                inspectorStatusLine("Connecting\u2026"),
+            ),
+        )
+        assertEquals(
+            InspectorStatusDisplay(message = "rate limit", sessionBadge = "session b45c68ce"),
+            inspectorStatusDisplay(
+                InspectorLiveState.Disconnected,
+                inspectorStatusLine(voiceError("rate limit", "b45c68ce")),
+            ),
+        )
+        assertEquals(
+            InspectorStatusDisplay(message = "Disconnected", sessionBadge = null),
+            inspectorStatusDisplay(
+                InspectorLiveState.Muted,
+                inspectorStatusLine("Disconnected"),
+            ),
+        )
+    }
+
+    @Test
     fun releaseStatusHasNoSessionBadge() {
         assertEquals(
             InspectorStatusLine(message = "Disconnected", sessionBadge = null),
