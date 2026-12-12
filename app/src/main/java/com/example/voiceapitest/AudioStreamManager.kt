@@ -2,9 +2,7 @@ package com.example.voiceapitest
 
 import android.media.AudioAttributes
 import android.media.AudioFormat
-import android.media.AudioRecord
 import android.media.AudioTrack
-import android.media.MediaRecorder
 import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,13 +44,23 @@ internal interface AudioEngine {
 
     var onPlaybackIdle: (() -> Unit)?
 
+    /** Invoked once the capture path gives up on the microphone and stops for good. */
+    var onCaptureFailed: (() -> Unit)?
+        get() = null
+        set(_) {
+        }
+
     /** Live capture health for the mic chip; capture-free engines leave the default idle flow. */
     val micConditions: StateFlow<MicCaptureConditions>
         get() = idleMicConditions
 
     fun setMicConditionListener(listener: ((MicCaptureConditions) -> Unit)?) = Unit
 
-    fun startCapture(onAudioData: (String) -> Unit): Int
+    /**
+     * Starts capture. The result distinguishes a denied `RECORD_AUDIO` grant from a hardware or
+     * initialisation failure, so the UI never blames the permission for an `AudioRecord` fault.
+     */
+    fun startCapture(onAudioData: (String) -> Unit): MicStartResult
 
     fun stopCapture()
 
@@ -74,19 +82,33 @@ internal interface AudioEngine {
 internal val idleMicConditions: StateFlow<MicCaptureConditions> =
     MutableStateFlow(MicCaptureConditions.Idle)
 
-class AudioStreamManager internal constructor(
+/**
+ * A `read <= 0` from the microphone is retried with a bounded backoff before capture is given up.
+ * Each attempt opens a fresh [MicSource]; the failed one is stopped, released and detached first so
+ * neither a later [stopCapture] nor the next attempt can touch a released source.
+ */
+internal class AudioStreamManager internal constructor(
     private val voiceLog: VoiceSessionLogger = NoOpVoiceSessionLogger,
     private val silenceWatcher: (Int) -> RecordingSilenceWatcher = { RecordingSilenceWatcher.None },
     private val watchdog: MicWatchdog = ThreadMicWatchdog(),
     private val clock: () -> Long = { System.currentTimeMillis() },
-) : AudioEngine {
-    private val pipeline = AudioPipelineState<AudioRecord, AudioTrack>()
-    private val captureEffects = CaptureEffectSession(AndroidCaptureEffects.sources) { name, stage, error ->
+    private val micSourceFactory: () -> MicOpenResult = { AndroidMicSource.open() },
+    private val sleeper: (Long) -> Boolean = ::interruptibleSleep,
+    private val captureEffects: CaptureEffectSession = CaptureEffectSession(AndroidCaptureEffects.sources) { name, stage, error ->
         Log.w(LOG_TAG, captureEffectFailure(name, stage, error))
-    }
+    },
+    private val encodePcm: (FloatArray) -> String = ::float32ToPcm16Base64,
+) : AudioEngine {
+    private val pipeline = AudioPipelineState<MicSource, AudioTrack>()
     private val micDiagnostics = MicDiagnostics(emit = voiceLog::log)
 
+    /** Set while the capture thread sits in a backoff sleep, so [stopCapture] can interrupt it. */
+    @Volatile
+    private var backoffThread: Thread? = null
+
     override var onPlaybackIdle: (() -> Unit)? = null
+
+    override var onCaptureFailed: (() -> Unit)? = null
 
     override val audioLevel: MutableStateFlow<Float> = MutableStateFlow(0f)
 
@@ -108,39 +130,48 @@ class AudioStreamManager internal constructor(
     private var micCloseReason = MIC_REASON_LOOP_EXIT
     private var notifyingIdle = false
 
-    /** @return [SAMPLE_RATE] when capture is running, or 0 when RECORD_AUDIO is denied. */
-    override fun startCapture(onAudioData: (String) -> Unit): Int {
-        val epoch = pipeline.beginStartCapture() ?: return SAMPLE_RATE
-        val built = buildRecord()
-        if (built == null) {
-            pipeline.abortStartCapture(epoch)
-            return 0
+    /** Starts capture, reporting why it failed so the UI never blames the permission by default. */
+    override fun startCapture(onAudioData: (String) -> Unit): MicStartResult {
+        val epoch = pipeline.beginStartCapture() ?: return MicStartResult.Started(SAMPLE_RATE)
+        val source = when (val open = openMicSource()) {
+            is MicOpenResult.Opened -> open.source
+            is MicOpenResult.Failed -> {
+                Log.w(LOG_TAG, "AudioRecord open failed reason=${open.reason}")
+                pipeline.abortStartCapture(epoch)
+                return MicStartResult.Failed(open.reason)
+            }
         }
-        val record = built.record
         var published = false
         try {
-            captureEffects.attach(epoch, record.audioSessionId)
+            captureEffects.attach(epoch, source.audioSessionId)
             try {
-                record.startRecording()
+                source.startRecording()
+            } catch (denied: SecurityException) {
+                captureEffects.release(epoch)
+                micDiagnostics.captureFailed(openInfo(source), denied.javaClass.simpleName)
+                releaseSource(source)
+                pipeline.abortStartCapture(epoch)
+                Log.w(LOG_TAG, "RECORD_AUDIO is not granted", denied)
+                return MicStartResult.Failed(MicFailure.PermissionDenied)
             } catch (error: IllegalStateException) {
                 captureEffects.release(epoch)
-                micDiagnostics.captureFailed(openInfo(built), error.javaClass.simpleName)
-                record.release()
+                micDiagnostics.captureFailed(openInfo(source), error.javaClass.simpleName)
+                releaseSource(source)
                 pipeline.abortStartCapture(epoch)
                 Log.w(LOG_TAG, "AudioRecord.start failed type=${error.javaClass.simpleName}")
-                return 0
+                return MicStartResult.Failed(MicFailure.StartFailed)
             }
-            val thread = Thread({ captureLoop(epoch, record, onAudioData) }, "voice-capture")
-            beginMicSession(built)
-            published = pipeline.completeStartCapture(epoch, record, thread)
+            val thread = Thread({ captureLoop(epoch, source, onAudioData) }, "voice-capture")
+            beginMicSession(source)
+            published = pipeline.completeStartCapture(epoch, source, thread)
             if (!published) {
                 endMicSession()
                 captureEffects.release(epoch)
-                stopAndRelease(record)
-                return 0
+                stopAndRelease(source)
+                return MicStartResult.Failed(MicFailure.StartFailed)
             }
             Log.d(LOG_TAG, "Audio capture started at $SAMPLE_RATE Hz")
-            return SAMPLE_RATE
+            return MicStartResult.Started(SAMPLE_RATE)
         } finally {
             if (!published) captureEffects.release(epoch)
         }
@@ -150,15 +181,17 @@ class AudioStreamManager internal constructor(
         val stopping = pipeline.beginStopCapture() ?: return
         if (stopping.thread === Thread.currentThread()) return
         synchronized(micLock) { micCloseReason = MIC_REASON_STOP }
-        val record = stopping.device
+        // A restart parked in its backoff must abort now instead of opening a source after stop.
+        backoffThread?.let { it.interrupt() }
+        val source = stopping.device
         try {
-            record?.stop()
+            source?.stop()
         } catch (error: IllegalStateException) {
             Log.w(LOG_TAG, "AudioRecord.stop failed type=${error.javaClass.simpleName}")
         }
         stopping.thread?.join()
         captureEffects.release(stopping.epoch)
-        record?.release()
+        source?.release()
         pipeline.finishStopCapture(stopping.epoch)
         endMicSession()
         audioLevel.value = 0f
@@ -179,6 +212,9 @@ class AudioStreamManager internal constructor(
     }
 
     internal fun acceptsPlayback(): Boolean = pipeline.acceptsPlayback()
+
+    /** True between [stopCapture] claiming the capture and the loop releasing it; used by tests. */
+    internal fun isCaptureStopping(): Boolean = pipeline.isCaptureStopping()
 
     override fun stopPlayback() {
         val stopping = pipeline.beginStopPlayback()
@@ -216,7 +252,9 @@ class AudioStreamManager internal constructor(
         }
     }
 
-    private fun captureLoop(epoch: Int, record: AudioRecord, onAudioData: (String) -> Unit) {
+    private fun captureLoop(epoch: Int, initial: MicSource, onAudioData: (String) -> Unit) {
+        var source = initial
+        var restartsUsed = 0
         try {
             val floatBuffer = FloatArray(BUFFER_SIZE)
             val audioBuffer: MutableList<FloatArray> = mutableListOf()
@@ -224,13 +262,34 @@ class AudioStreamManager internal constructor(
             val chunkSizeSamples = (SAMPLE_RATE * CHUNK_DURATION_MS) / 1000
 
             while (pipeline.captureOpen(epoch)) {
-                val read = record.read(floatBuffer, 0, BUFFER_SIZE, AudioRecord.READ_BLOCKING)
+                val read = source.read(floatBuffer, 0, BUFFER_SIZE)
                 val at = clock()
                 if (read <= 0) {
+                    // Claiming the device distinguishes an intentional stop, which wakes a blocked read
+                    // with a negative code, from a source that died while capture is expected open.
+                    val failed = pipeline.claimCaptureDevice(epoch) ?: break
                     recordMicReadError(read)
-                    break
+                    when (val outcome = restartCapture(epoch, failed, read, restartsUsed)) {
+                        is CaptureRestart.Recovered -> {
+                            source = outcome.source
+                            restartsUsed = outcome.attempts
+                            continue
+                        }
+                        CaptureRestart.Aborted -> {
+                            // A cancelled backoff without a stop means the source is still expected open:
+                            // that is a dead microphone we could not replace, so escalate rather than
+                            // silently leaving the session believing capture is alive.
+                            if (pipeline.captureOpen(epoch)) escalateCaptureFailure(epoch)
+                            return
+                        }
+                        CaptureRestart.Exhausted -> {
+                            if (pipeline.captureOpen(epoch)) escalateCaptureFailure(epoch)
+                            return
+                        }
+                    }
                 }
                 if (!pipeline.captureOpen(epoch)) break
+                restartsUsed = 0
                 val data = floatBuffer.copyOf(read)
 
                 var sum = 0.0
@@ -265,22 +324,180 @@ class AudioStreamManager internal constructor(
                         }
                     }
 
-                    onAudioData(float32ToPcm16Base64(chunk))
+                    onAudioData(encodePcm(chunk))
                 }
             }
         } finally {
             voiceLog.flushInput()
-            val owned = pipeline.takeCaptureDeviceIfStopping(epoch)
+            val owned = pipeline.finishCaptureLoop(epoch)
             if (owned != null) {
                 captureEffects.release(epoch)
                 stopAndRelease(owned)
-                pipeline.finishStopCapture(epoch)
-                endMicSession()
-                audioLevel.value = 0f
+            }
+            endMicSession()
+            audioLevel.value = 0f
+        }
+    }
+
+    /**
+     * Bounded backoff restart of a capture whose source returned [code]. The failed source is fully
+     * detached before the first sleep, so neither this restart nor a concurrent [stopCapture] can
+     * touch it again. Returns the live replacement, or why recovery stopped.
+     */
+    private fun restartCapture(
+        epoch: Int,
+        failed: MicSource,
+        code: Int,
+        used: Int,
+    ): CaptureRestart {
+        detachFailedSource(epoch, failed)
+        var attempts = used
+        while (attempts < MAX_RESTART_ATTEMPTS) {
+            if (!pipeline.captureOpen(epoch)) return CaptureRestart.Aborted
+            val attempt = attempts + 1
+            val delayMs = RESTART_DELAYS_MS[attempts]
+            micDiagnostics.restart(
+                attempt = attempt,
+                maxAttempts = MAX_RESTART_ATTEMPTS,
+                delayMs = delayMs,
+                code = code,
+                outcome = RESTART_SCHEDULED,
+            )
+            if (!awaitBackoff(delayMs) || !pipeline.captureOpen(epoch)) {
+                micDiagnostics.restart(
+                    attempt = attempt,
+                    maxAttempts = MAX_RESTART_ATTEMPTS,
+                    delayMs = delayMs,
+                    code = code,
+                    outcome = RESTART_ABORTED,
+                )
+                return CaptureRestart.Aborted
+            }
+            attempts = attempt
+            val opened = openReplacement(epoch)
+            if (opened is Replacement.Opened) {
+                if (pipeline.installCaptureDevice(epoch, opened.source)) {
+                    // Published: from here the pipeline owns the source, so a concurrent stop takes it
+                    // and releases it. Returning early keeps the loop from releasing it twice.
+                    if (resumeMicSession(epoch, opened.source, attempt)) {
+                        micDiagnostics.restart(
+                            attempt = attempt,
+                            maxAttempts = MAX_RESTART_ATTEMPTS,
+                            delayMs = delayMs,
+                            code = code,
+                            outcome = RESTART_SUCCEEDED,
+                        )
+                        return CaptureRestart.Recovered(opened.source, attempt)
+                    }
+                    micDiagnostics.restart(
+                        attempt = attempt,
+                        maxAttempts = MAX_RESTART_ATTEMPTS,
+                        delayMs = delayMs,
+                        code = code,
+                        outcome = RESTART_ABORTED,
+                    )
+                    return CaptureRestart.Aborted
+                }
+                // The phase moved on before the install, so the source is still ours to retire.
+                captureEffects.release(epoch)
+                stopSilenceWatcher()
+                stopWatchdog()
+                stopAndRelease(opened.source)
+                micDiagnostics.restart(
+                    attempt = attempt,
+                    maxAttempts = MAX_RESTART_ATTEMPTS,
+                    delayMs = delayMs,
+                    code = code,
+                    outcome = RESTART_ABORTED,
+                )
+                return CaptureRestart.Aborted
+            }
+            val failure = (opened as Replacement.Failed).reason
+            // A denied grant is final; a transient init or start failure consumes an attempt instead.
+            micDiagnostics.restart(
+                attempt = attempt,
+                maxAttempts = MAX_RESTART_ATTEMPTS,
+                delayMs = delayMs,
+                code = code,
+                outcome = if (failure == MicFailure.PermissionDenied) RESTART_EXHAUSTED else RESTART_FAILED,
+            )
+            if (failure == MicFailure.PermissionDenied) return CaptureRestart.Exhausted
+        }
+        micDiagnostics.restart(
+            attempt = attempts,
+            maxAttempts = MAX_RESTART_ATTEMPTS,
+            delayMs = 0L,
+            code = code,
+            outcome = RESTART_EXHAUSTED,
+        )
+        return CaptureRestart.Exhausted
+    }
+
+    /**
+     * Opens and starts one replacement, retiring it itself when it cannot start. Returning the source
+     * only once it is recording keeps the loop free of half-opened state.
+     */
+    private fun openReplacement(epoch: Int): Replacement = when (val open = openMicSource()) {
+        is MicOpenResult.Opened -> {
+            val source = open.source
+            captureEffects.attach(epoch, source.audioSessionId)
+            val failure = try {
+                source.startRecording()
+                null
+            } catch (denied: SecurityException) {
+                captureEffects.release(epoch)
+                Log.w(LOG_TAG, "RECORD_AUDIO is not granted", denied)
+                MicFailure.PermissionDenied
+            } catch (error: IllegalStateException) {
+                captureEffects.release(epoch)
+                Log.w(LOG_TAG, "AudioRecord.start failed type=${error.javaClass.simpleName}")
+                MicFailure.StartFailed
+            }
+            if (failure == null) {
+                Replacement.Opened(source)
             } else {
-                endMicSession()
+                releaseSource(source)
+                Replacement.Failed(failure)
             }
         }
+        is MicOpenResult.Failed -> Replacement.Failed(open.reason)
+    }
+
+    /**
+     * Sleeps the restart backoff on the capture thread. Both the production sleeper and the injected
+     * one return false when the thread is interrupted, which is how [stopCapture] aborts a pending
+     * restart instead of letting it open a source after the user stopped.
+     */
+    private fun awaitBackoff(delayMs: Long): Boolean {
+        backoffThread = Thread.currentThread()
+        try {
+            return sleeper(delayMs)
+        } finally {
+            backoffThread = null
+        }
+    }
+
+    /**
+     * Retires the source that failed before any backoff sleeps, so neither this restart nor a
+     * concurrent [stopCapture] can touch a released source again. Publishing `active=false` also lets
+     * a successful restart clear the latched capture error on the mic chip.
+     */
+    private fun detachFailedSource(epoch: Int, failed: MicSource) {
+        stopSilenceWatcher()
+        stopWatchdog()
+        captureEffects.release(epoch)
+        stopAndRelease(failed)
+        publishMicConditions(MicCaptureConditions(active = false, error = true))
+    }
+
+    private fun escalateCaptureFailure(epoch: Int) {
+        pipeline.finishCaptureLoop(epoch)
+        synchronized(micLock) { micCloseReason = MIC_REASON_READ_ERROR }
+        endMicSession()
+        publishMicConditions(MicCaptureConditions(active = false, error = true))
+        audioLevel.value = 0f
+        Log.w(LOG_TAG, "Audio capture failed after $MAX_RESTART_ATTEMPTS restart attempts")
+        onCaptureFailed?.invoke()
     }
 
     private fun recordMicReadError(code: Int) {
@@ -290,25 +507,51 @@ class AudioStreamManager internal constructor(
         publishMicConditions(micConditions.value.copy(error = true))
     }
 
-    private fun beginMicSession(built: BuiltRecord) {
+    private fun beginMicSession(source: MicSource) {
         synchronized(micLock) {
             micOpen = true
             micCloseReason = MIC_REASON_LOOP_EXIT
         }
-        micDiagnostics.captureStarted(openInfo(built), atMs = clock())
+        micDiagnostics.captureStarted(openInfo(source), atMs = clock())
         publishMicConditions(MicCaptureConditions(active = true))
-        startSilenceWatcher(built.record.audioSessionId)
+        startSilenceWatcher(source.audioSessionId)
         startWatchdog()
+    }
+
+    /**
+     * Re-attaches diagnostics for a replacement source without restarting the capture session. Returns
+     * false when a concurrent stop claimed the phase first, and then leaves nothing attached, so a
+     * stale `active = true`, a leaked watcher or a stale watchdog can never outlive the session.
+     */
+    private fun resumeMicSession(epoch: Int, source: MicSource, attempt: Int): Boolean {
+        synchronized(micLock) {
+            if (!micOpen) return false
+            micCloseReason = MIC_REASON_LOOP_EXIT
+        }
+        if (!pipeline.captureOpen(epoch)) return false
+        micDiagnostics.reopened(openInfo(source), attempt = attempt, atMs = clock())
+        publishMicConditions(MicCaptureConditions(active = true))
+        startSilenceWatcher(source.audioSessionId)
+        startWatchdog()
+        if (pipeline.captureOpen(epoch)) return true
+        // A stop landed while we were attaching: undo it and let [stopCapture] own the final publish.
+        stopWatchdog()
+        stopSilenceWatcher()
+        return false
     }
 
     private fun endMicSession() {
         val reason = synchronized(micLock) {
-            if (!micOpen) return
-            micOpen = false
-            micCloseReason
+            if (!micOpen) null else {
+                micOpen = false
+                micCloseReason
+            }
         }
+        // Always retire the per-session helpers: a stop that races a restart still has to leave no
+        // watchdog or silence watcher behind, and both stop calls are idempotent.
         stopWatchdog()
         stopSilenceWatcher()
+        if (reason == null) return
         micDiagnostics.captureStopped(reason, atMs = clock())
         publishMicConditions(MicCaptureConditions.Idle)
     }
@@ -365,37 +608,20 @@ class AudioStreamManager internal constructor(
         micConditionListener?.invoke(conditions)
     }
 
-    private fun openInfo(built: BuiltRecord): MicOpenInfo {
-        val record = built.record
-        val state = try {
-            audioRecordStateName(record.state)
-        } catch (_: IllegalStateException) {
-            "UNKNOWN"
-        }
-        val recordingState = try {
-            audioRecordingStateName(record.recordingState)
-        } catch (_: IllegalStateException) {
-            "UNKNOWN"
-        }
-        val sessionId = try {
-            record.audioSessionId
-        } catch (_: IllegalStateException) {
-            0
-        }
-        return MicOpenInfo(
-            sampleRate = SAMPLE_RATE,
-            channels = "CHANNEL_IN_MONO",
-            encoding = "ENCODING_PCM_FLOAT",
-            bufferBytes = built.bufferBytes,
-            minBufferBytes = built.minBufferBytes,
-            audioSource = "VOICE_COMMUNICATION",
-            sessionId = sessionId,
-            state = state,
-            recordingState = recordingState,
-            effectsAvailable = captureEffects.availability(),
-            effectsAttached = captureEffects.attachedNames(),
-        )
+    private fun openMicSource(): MicOpenResult = try {
+        micSourceFactory()
+    } catch (denied: SecurityException) {
+        Log.w(LOG_TAG, "RECORD_AUDIO is not granted", denied)
+        MicOpenResult.Failed(MicFailure.PermissionDenied)
+    } catch (error: RuntimeException) {
+        Log.w(LOG_TAG, "AudioRecord open failed type=${error.javaClass.simpleName}")
+        MicOpenResult.Failed(MicFailure.NotInitialized)
     }
+
+    private fun openInfo(source: MicSource): MicOpenInfo = source.openInfo.copy(
+        effectsAvailable = captureEffects.availability(),
+        effectsAttached = captureEffects.attachedNames(),
+    )
 
     private fun playLoop(epoch: Int) {
         var outcome = PlaybackStep.Continue
@@ -481,39 +707,21 @@ class AudioStreamManager internal constructor(
         }
     }
 
-    private fun buildRecord(): BuiltRecord? {
-        val minBufferSize = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_FLOAT
-        )
-        val bufferBytes = minBufferSize * 2
-        return try {
-            val record = AudioRecord.Builder()
-                .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setSampleRate(SAMPLE_RATE)
-                        .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                        .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                        .build()
-                )
-                .setBufferSizeInBytes(bufferBytes)
-                .build()
-            BuiltRecord(record, minBufferSize, bufferBytes)
-        } catch (denied: SecurityException) {
-            Log.w(LOG_TAG, "RECORD_AUDIO is not granted", denied)
-            null
-        }
-    }
-
-    private fun stopAndRelease(record: AudioRecord) {
+    private fun stopAndRelease(source: MicSource) {
         try {
-            record.stop()
+            source.stop()
         } catch (error: IllegalStateException) {
             Log.w(LOG_TAG, "AudioRecord.stop failed type=${error.javaClass.simpleName}")
         }
-        record.release()
+        releaseSource(source)
+    }
+
+    private fun releaseSource(source: MicSource) {
+        try {
+            source.release()
+        } catch (error: IllegalStateException) {
+            Log.w(LOG_TAG, "AudioRecord.release failed type=${error.javaClass.simpleName}")
+        }
     }
 
     private fun flushTrack(track: AudioTrack) {
@@ -542,11 +750,20 @@ class AudioStreamManager internal constructor(
         override fun play() = track.play()
     }
 
-    private class BuiltRecord(
-        val record: AudioRecord,
-        val minBufferBytes: Int,
-        val bufferBytes: Int,
-    )
+    private sealed interface CaptureRestart {
+        class Recovered(val source: MicSource, val attempts: Int) : CaptureRestart
+
+        data object Aborted : CaptureRestart
+
+        data object Exhausted : CaptureRestart
+    }
+
+    private sealed interface Replacement {
+        class Opened(val source: MicSource) : Replacement
+
+        /** The source was retired by the opener, so nothing is left to release here. */
+        data class Failed(val reason: MicFailure) : Replacement
+    }
 
     companion object {
         private const val LOG_TAG = "AudioStreamManager"
@@ -556,5 +773,24 @@ class AudioStreamManager internal constructor(
         private const val MIC_REASON_READ_ERROR = "read_error"
         private const val MIC_REASON_LOOP_EXIT = "loop_exit"
         const val SAMPLE_RATE = 24000
+
+        /** Backoff between capture restarts; three attempts cover roughly 1.5 s of a dead source. */
+        internal val RESTART_DELAYS_MS = longArrayOf(150L, 400L, 1_000L)
+        internal const val MAX_RESTART_ATTEMPTS = 3
+
+        private const val RESTART_SCHEDULED = "scheduled"
+        private const val RESTART_SUCCEEDED = "succeeded"
+        private const val RESTART_FAILED = "failed"
+        private const val RESTART_EXHAUSTED = "exhausted"
+        private const val RESTART_ABORTED = "aborted"
+
+        /** Default backoff: interruptible so [stopCapture] can abort a pending restart instantly. */
+        private fun interruptibleSleep(delayMs: Long): Boolean = try {
+            Thread.sleep(delayMs)
+            true
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
     }
 }

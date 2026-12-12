@@ -10,6 +10,7 @@ import com.example.voiceapitest.protocol.ServerEvent
 import com.example.voiceapitest.protocol.ToolCallBatch
 import com.example.voiceapitest.protocol.ToolResult
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -31,6 +32,8 @@ class VoiceApiClient internal constructor(
     audio: AudioEngine? = null,
     private val voiceLog: VoiceSessionLogger = NoOpVoiceSessionLogger,
     silenceWatcher: (Int) -> RecordingSilenceWatcher = { RecordingSilenceWatcher.None },
+    connectDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val credentialDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val audioManager = audio ?: AudioStreamManager(
         voiceLog = voiceLog,
@@ -62,6 +65,7 @@ class VoiceApiClient internal constructor(
             micHealth.setConditions(conditions)
             publishSilenced(conditions.silenced)
         }
+        audioManager.onCaptureFailed = ::onCaptureFailed
     }
 
     private val sessionLock = Any()
@@ -126,7 +130,7 @@ class VoiceApiClient internal constructor(
 
     val audioLevel = audioManager.audioLevel
 
-    private val connectScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val connectScope = CoroutineScope(SupervisorJob() + connectDispatcher)
 
     private val credentialConnect = CredentialConnect(
         scope = connectScope,
@@ -491,10 +495,28 @@ class VoiceApiClient internal constructor(
     fun stopSpeak() {
         micIntent = MicIntent.Muted
         micHealth.setMuted(true)
+        // An explicit mute is a user decision, so a latched capture error must not outlive it; the
+        // chip follows the mute switch again until the next capture reports a real fault.
+        micHealth.clearError()
         audioManager.stopCapture()
         _isSpeakActive.value = false
         publishStatus("Finished conversation")
         audioFocus.onSignal(AudioFocusSignal.CaptureEnded)
+    }
+
+    /**
+     * The capture path exhausted its restart budget, so there is no live `AudioRecord` behind
+     * [_isSpeakActive] any more. Flipping the flag is what stops the UI from pretending the
+     * microphone still streams; the chip keeps showing [MicHealthState.Error] via the latched
+     * capture conditions until the next [startSpeak].
+     */
+    private fun onCaptureFailed() {
+        Log.w(LOG_TAG, "Audio capture gave up on the microphone")
+        micIntent = MicIntent.Muted
+        micHealth.markError()
+        _isSpeakActive.value = false
+        publishError(MIC_FAILED_STATUS)
+        audioFocus.onSignal(AudioFocusSignal.CaptureStopped)
     }
 
     private fun ensureListening() {
@@ -503,7 +525,7 @@ class VoiceApiClient internal constructor(
     }
 
     private fun openMicrophone() {
-        val sampleRate = audioManager.startCapture { base64Audio ->
+        val result = audioManager.startCapture { base64Audio ->
             webSocket?.let { socket ->
                 sendClient(socket, ClientEvent.InputAudioBufferAppend(base64Audio))
             }
@@ -513,8 +535,8 @@ class VoiceApiClient internal constructor(
             _isSpeakActive.value = false
             return
         }
-        if (sampleRate == 0) {
-            publishError("Microphone permission is missing")
+        if (result is MicStartResult.Failed) {
+            publishError(micFailureMessage(result.reason))
             micHealth.markError()
             _isSpeakActive.value = false
             return
@@ -543,7 +565,7 @@ class VoiceApiClient internal constructor(
     private suspend fun resolveCredential(): RealtimeCredentials.Resolution {
         val started = System.currentTimeMillis()
         try {
-            val resolution = resolveVoiceCredential(debugApiKey, bearerTokenProvider)
+            val resolution = resolveVoiceCredential(debugApiKey, bearerTokenProvider, credentialDispatcher)
             logCredential(resolution, System.currentTimeMillis() - started)
             return resolution
         } catch (error: CancellationException) {
@@ -599,6 +621,7 @@ class VoiceApiClient internal constructor(
     companion object {
         private const val LOG_TAG = "VoiceApiClient"
         private const val CLOSE_REASON = "Voice Agent deactivated"
+        private const val MIC_FAILED_STATUS = "Microphone stopped"
         private const val GREETING_INSTRUCTIONS =
             "Begrüße den Nutzer einmal in einem kurzen, natürlichen deutschen Satz als Sprachassistent im Auto. " +
                 "Erwähne kurz, dass du Bildschirme wechseln oder den aktuellen Bildschirm analysieren kannst. " +

@@ -85,7 +85,8 @@ class UserTranscriptTest {
         override val audioLevel: StateFlow<Float> = level
         override var onPlaybackIdle: (() -> Unit)? = null
 
-        override fun startCapture(onAudioData: (String) -> Unit): Int = AudioStreamManager.SAMPLE_RATE
+        override fun startCapture(onAudioData: (String) -> Unit): MicStartResult =
+            MicStartResult.Started(AudioStreamManager.SAMPLE_RATE)
 
         override fun stopCapture() = Unit
 

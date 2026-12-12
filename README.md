@@ -142,7 +142,17 @@ The emulator microphone is flaky; see [issue #1](https://github.com/rmh78/grok-v
 The Voice Inspector mic chip and the `mic.*` NDJSON lines show *why* the microphone is quiet:
 `Mic: Silent` with `mic.silent` means the host mic delivers digital zeros (`adb emu avd hostmicoff`),
 `Mic: Silenced` with `mic.silenced` means the OS muted our capture session, and a `mic.stall` or
-`mic.read_error` line means `AudioRecord.read` stopped returning data.
+`mic.read_error` line means `AudioRecord.read` stopped returning data. A `mic.read_error` no longer
+ends capture on its own: the app replaces the `AudioRecord` behind `mic.restart` lines (backoff
+`150`/`400`/`1000` ms) and only gives up — `Mic: Error`, mic button back to **Unmute** — once those
+three attempts are exhausted.
+
+A microphone that never starts is reported for what it is: `Microphone permission is missing` only
+when `RECORD_AUDIO` was denied (`SecurityException`), `Microphone could not be initialized` when
+`getMinBufferSize` returns an error code, the format is unsupported, or the record stays
+uninitialised, and `Microphone failed to start` when a built record refuses to enter
+`RECORDSTATE_RECORDING`. Those failures are logged as `mic.open` with `started:false` and the
+`AudioRecord` is released, so a retry starts from a clean state.
 
 ## Debug session logging
 
@@ -160,9 +170,17 @@ Debug builds write a per-session NDJSON log through `DebugVoiceSessionLogger`; r
 - **Microphone diagnostics:** `mic.open` (sample rate, channel/encoding, buffer sizes, audio source,
   audio session id, `AudioRecord` state/recording state, capture-effect availability and attachment),
   `mic.close` (reason, chunks, bytes, duration), `mic.read_error` (return code and consecutive count),
-  `mic.stall` (no chunk for more than 750 ms, repeated at most every 2 s), `mic.silent` (digital-zero
-  PCM for 2 s, plus the `silent:false` line when audio resumes) and `mic.silenced` (API 29+
+  `mic.restart` (attempt, max_attempts, delay_ms, reason, code, outcome), `mic.stall` (no chunk for
+  more than 750 ms, repeated at most every 2 s), `mic.silent` (digital-zero PCM for 2 s, plus the
+  `silent:false` line when audio resumes) and `mic.silenced` (API 29+
   `AudioRecordingCallback.isClientSilenced` transitions for our session).
+- **Capture restarts:** a `read <= 0` while capture is expected open emits `mic.read_error` and then
+  one `mic.restart` line per attempt with `outcome` `scheduled`, followed by `succeeded`, `failed`,
+  `exhausted` or `aborted`. The backoff is `150`, `400`, then `1000` ms for at most three
+  consecutive attempts; a healthy chunk resets the counter, and a successful attempt logs a fresh
+  `mic.open` line with `reopened:true` and the new audio session id. `aborted` means a
+  `stopCapture()`/`disconnect()` won the race during the backoff, and `exhausted` ends capture with
+  `mic.close` (`reason:read_error`), a `Mic: Error` chip and the mic button back on **Unmute**.
 - **Audio focus:** `focus.change` logs every request result (`granted`/`denied`), every
   `OnAudioFocusChangeListener` callback (`AUDIOFOCUS_LOSS`, `AUDIOFOCUS_LOSS_TRANSIENT`,
   `AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK`, `AUDIOFOCUS_GAIN`) and abandonment.

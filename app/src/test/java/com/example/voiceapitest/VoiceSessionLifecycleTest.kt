@@ -210,10 +210,10 @@ class VoiceSessionLifecycleTest {
         override val audioLevel: StateFlow<Float> = level
         override var onPlaybackIdle: (() -> Unit)? = null
 
-        override fun startCapture(onAudioData: (String) -> Unit): Int {
+        override fun startCapture(onAudioData: (String) -> Unit): MicStartResult {
             calls += "startCapture"
             capturing = true
-            return AudioStreamManager.SAMPLE_RATE
+            return MicStartResult.Started(AudioStreamManager.SAMPLE_RATE)
         }
 
         override fun stopCapture() {
