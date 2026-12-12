@@ -122,8 +122,8 @@ internal class AudioStreamManager internal constructor(
     /**
      * Sources that have already been stopped. The stall watchdog, the capture loop and
      * [stopCapture] can race for the same `AudioRecord`, and a second `stop` on a released record is
-     * an `IllegalStateException` in the log at best; this makes every stop exactly once. Entries are
-     * dropped again on release, so a long session cannot accumulate dead records.
+     * an `IllegalStateException` in the log at best; this makes every stop exactly once. Cleared when
+     * a capture session begins, so a long-lived app cannot accumulate dead records.
      */
     private val stoppedSources: MutableSet<MicSource> =
         java.util.Collections.newSetFromMap(java.util.IdentityHashMap())
@@ -562,6 +562,9 @@ internal class AudioStreamManager internal constructor(
             micCloseReason = MIC_REASON_LOOP_EXIT
         }
         stalledSource = null
+        // A new session starts from a clean slate: every record from the previous one is already
+        // detached and released, so nothing can race a stop for them any more.
+        synchronized(stoppedSources) { stoppedSources.clear() }
         micDiagnostics.captureStarted(openInfo(source), atMs = clock())
         publishMicConditions(MicCaptureConditions(active = true))
         startSilenceWatcher(source.audioSessionId)
@@ -782,7 +785,6 @@ internal class AudioStreamManager internal constructor(
     }
 
     private fun releaseSource(source: MicSource) {
-        synchronized(stoppedSources) { stoppedSources.remove(source) }
         try {
             source.release()
         } catch (error: IllegalStateException) {
