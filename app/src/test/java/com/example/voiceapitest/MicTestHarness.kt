@@ -1,0 +1,346 @@
+package com.example.voiceapitest
+
+import org.junit.Assert.fail
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * JVM-only capture rig: scripted [MicSource] reads, a backoff sleeper the test drives by hand, and
+ * bookkeeping for every source, effect handle and silence watcher the engine creates. No Robolectric,
+ * no `AudioRecord`, no real sleeps, so every transition is deterministic.
+ */
+
+/** One NDJSON line, captured instead of written so assertions stay cheap. */
+internal class CapturedLine(val kind: String, val fields: Map<String, Any?>)
+
+internal class RecordingVoiceLog : VoiceSessionLogger {
+    private val lines = CopyOnWriteArrayList<CapturedLine>()
+
+    val recorded: List<CapturedLine> get() = lines.toList()
+
+    private val chunks = AtomicInteger()
+
+    /** Number of PCM buffers the capture loop handed to the logger; a JVM-safe "audio arrived" signal. */
+    val inputChunks: Int get() = chunks.get()
+
+    override fun log(kind: String, fields: Map<String, Any?>) {
+        lines.add(CapturedLine(kind, fields))
+    }
+
+    override fun recordInput(samples: FloatArray) {
+        chunks.incrementAndGet()
+    }
+
+    fun ofKind(kind: String): List<CapturedLine> = recorded.filter { it.kind == kind }
+
+    fun int(line: CapturedLine, name: String): Int = (line.fields[name] as Number).toInt()
+
+    fun long(line: CapturedLine, name: String): Long = (line.fields[name] as Number).toLong()
+
+    fun string(line: CapturedLine, name: String): String? = line.fields[name] as String?
+
+    fun outcomes(kind: String, name: String): List<String> =
+        ofKind(kind).mapNotNull { string(it, name) }
+}
+
+/**
+ * A [MicSource] whose every read is decided by the test. [stop] and [release] wake a blocked read with
+ * `ERROR_INVALID_OPERATION`, which mirrors how a stopped `AudioRecord` returns from a blocking read.
+ */
+internal class ScriptedMicSource(
+    val label: String,
+    override val audioSessionId: Int,
+) : MicSource {
+    private val queued = LinkedBlockingQueue<Int>()
+
+    val startCount = AtomicInteger()
+    val stopCount = AtomicInteger()
+    val releaseCount = AtomicInteger()
+
+    @Volatile
+    var released = false
+        private set
+
+    /** When set, [startRecording] throws so a test can script a source that cannot open. */
+    @Volatile
+    var failStart = false
+
+    fun feedSamples(count: Int = 1) {
+        repeat(count) { queued.put(SAMPLES) }
+    }
+
+    fun feedError(code: Int) {
+        queued.put(code)
+    }
+
+    override val openInfo: MicOpenInfo
+        get() = MicOpenInfo(
+            sampleRate = AudioStreamManager.SAMPLE_RATE,
+            channels = "CHANNEL_IN_MONO",
+            encoding = "ENCODING_PCM_FLOAT",
+            bufferBytes = 8192,
+            minBufferBytes = 4096,
+            audioSource = "VOICE_COMMUNICATION",
+            sessionId = audioSessionId,
+            state = "INITIALIZED",
+            recordingState = "RECORDING",
+            effectsAvailable = emptyMap(),
+            effectsAttached = emptyList(),
+        )
+
+    override fun startRecording() {
+        if (failStart) throw IllegalStateException("scripted start failure")
+        startCount.incrementAndGet()
+    }
+
+    override fun read(buffer: FloatArray, offset: Int, size: Int): Int {
+        if (released) return ERROR_INVALID_OPERATION
+        val next = queued.take()
+        if (next < 0) return next
+        val count = minOf(next, size)
+        for (index in 0 until count) {
+            buffer[offset + index] = AUDIBLE_SAMPLE * ((index % 5) + 1)
+        }
+        return count
+    }
+
+    override fun stop() {
+        stopCount.incrementAndGet()
+        queued.offer(ERROR_INVALID_OPERATION)
+    }
+
+    override fun release() {
+        releaseCount.incrementAndGet()
+        released = true
+        queued.offer(ERROR_INVALID_OPERATION)
+    }
+
+    companion object {
+        const val ERROR_INVALID_OPERATION = -3
+        const val ERROR_DEAD_OBJECT = -6
+        const val SAMPLES = 1_200
+        const val AUDIBLE_SAMPLE = 0.02f
+    }
+}
+
+/**
+ * Creates a new [ScriptedMicSource] per call and remembers every one, so a test can prove that a
+ * stopped capture never opens a replacement and that every created source was released.
+ */
+internal class ScriptedMicFactory : () -> MicSource? {
+    val sources = CopyOnWriteArrayList<ScriptedMicSource>()
+    val calls = AtomicInteger()
+
+    @Volatile
+    var denyAccess = false
+
+    /** Fed to every newly created source, so a test can script an always-failing microphone. */
+    @Volatile
+    var onOpen: ((ScriptedMicSource) -> Unit)? = null
+
+    /** Makes every created source fail in `startRecording`, to cover the restart `failed` outcome. */
+    @Volatile
+    var failStarts = false
+
+    override fun invoke(): MicSource? {
+        calls.incrementAndGet()
+        if (denyAccess) return null
+        val source = ScriptedMicSource(
+            label = "mic-${sources.size}",
+            audioSessionId = SESSION_BASE + sources.size,
+        )
+        source.failStart = failStarts
+        sources.add(source)
+        onOpen?.invoke(source)
+        return source
+    }
+
+    companion object {
+        const val SESSION_BASE = 900
+    }
+}
+
+/**
+ * Backoff sleeper with a hand-driven gate. Every delay is recorded as it is requested via
+ * [awaitEntered], and (unless the gate started open) each call blocks until the test allows the
+ * attempt, so the abort-during-backoff race is deterministic rather than racy.
+ */
+internal class GatedSleeper(private val gateOpen: Boolean = false) : (Long) -> Boolean {
+    private val entered = LinkedBlockingQueue<Long>()
+    private val decisions = LinkedBlockingQueue<Boolean>()
+
+    override fun invoke(delayMs: Long): Boolean {
+        entered.offer(delayMs)
+        if (gateOpen) return true
+        return try {
+            decisions.take()
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
+    /** Blocks until the capture thread parks in a backoff sleep, then returns its delay. */
+    fun awaitEntered(timeoutMs: Long = 5_000): Long =
+        entered.poll(timeoutMs, TimeUnit.MILLISECONDS)
+            ?: run {
+                fail("backoff sleep was never entered")
+                -1L
+            }
+
+    fun allow() {
+        decisions.put(true)
+    }
+}
+
+internal class CountingSilenceWatchers : (Int) -> RecordingSilenceWatcher {
+    val created = CopyOnWriteArrayList<CountingWatcher>()
+
+    val startedCount: Int get() = created.count { it.startCount.get() > 0 }
+
+    val openCount: Int get() = created.count { it.startCount.get() > it.stopCount.get() }
+
+    override fun invoke(sessionId: Int): RecordingSilenceWatcher =
+        CountingWatcher(sessionId).also { created.add(it) }
+}
+
+internal class CountingWatcher(val sessionId: Int) : RecordingSilenceWatcher {
+    val startCount = AtomicInteger()
+    val stopCount = AtomicInteger()
+
+    override fun start(onSilenced: (Boolean) -> Unit) {
+        startCount.incrementAndGet()
+    }
+
+    override fun stop() {
+        stopCount.incrementAndGet()
+    }
+}
+
+/** Capture-effect source that reports every created handle so a test can prove none leak. */
+internal class CountingEffectSource(override val name: String) : CaptureEffectSource {
+    val created = CopyOnWriteArrayList<CountingEffectHandle>()
+
+    val openCount: Int get() = created.count { it.releasedCount == 0 }
+
+    override fun isAvailable(): Boolean = true
+
+    override fun create(sessionId: Int): CaptureEffectHandle =
+        CountingEffectHandle(sessionId).also { created.add(it) }
+}
+
+internal class CountingEffectHandle(val sessionId: Int) : CaptureEffectHandle {
+    @Volatile
+    var releasedCount = 0
+        private set
+
+    override fun enable() = Unit
+
+    override fun release() {
+        releasedCount += 1
+    }
+}
+
+internal object QuietWatchdog : MicWatchdog {
+    override fun start(onTick: () -> Unit) = Unit
+
+    override fun stop() = Unit
+}
+
+/** Fails the test instead of hanging when an expected capture transition never arrives. */
+internal fun awaitUntil(
+    message: String,
+    timeoutMs: Long = 5_000,
+    condition: () -> Boolean,
+) {
+    val deadline = System.currentTimeMillis() + timeoutMs
+    while (System.currentTimeMillis() < deadline) {
+        if (condition()) return
+        Thread.sleep(2)
+    }
+    fail("timed out waiting for $message")
+}
+
+/**
+ * Everything one capture session needs: the real [AudioStreamManager] with scripted sources, a gated
+ * backoff, counted effects and watchers, and a capturing NDJSON sink.
+ */
+internal class MicRig(
+    val sleeper: GatedSleeper = GatedSleeper(gateOpen = true),
+    val factory: ScriptedMicFactory = ScriptedMicFactory(),
+    val log: RecordingVoiceLog = RecordingVoiceLog(),
+) {
+    val effects = listOf(
+        CountingEffectSource("AcousticEchoCanceler"),
+        CountingEffectSource("NoiseSuppressor"),
+        CountingEffectSource("AutomaticGainControl"),
+    )
+    val watchers = CountingSilenceWatchers()
+    val delivered = CopyOnWriteArrayList<String>()
+
+    val manager = AudioStreamManager(
+        voiceLog = log,
+        silenceWatcher = watchers,
+        watchdog = QuietWatchdog,
+        clock = { System.currentTimeMillis() },
+        micSourceFactory = factory,
+        sleeper = sleeper,
+        captureEffects = CaptureEffectSession(effects, { _, _, _ -> }),
+        encodePcm = { chunk -> "pcm-${chunk.size}" },
+    )
+
+    /**
+     * Escalations are counted from the NDJSON stream rather than [AudioEngine.onCaptureFailed],
+     * because [VoiceApiClient] owns that single callback once it wraps the manager.
+     */
+    val captureFailures: Int
+        get() = log.ofKind("mic.close").count { log.string(it, "reason") == "read_error" }
+
+    fun start(): Int = manager.startCapture { delivered.add(it) }
+
+    fun awaitSource(index: Int): ScriptedMicSource {
+        awaitUntil("source $index to be created") { factory.sources.size > index }
+        return factory.sources[index]
+    }
+
+    fun awaitRestartOutcome(outcome: String) {
+        awaitUntil("mic.restart outcome=$outcome") {
+            log.outcomes("mic.restart", "outcome").contains(outcome)
+        }
+    }
+
+    fun awaitDelivered(count: Int) {
+        awaitUntil("$count delivered PCM chunks") { delivered.size >= count }
+    }
+
+    /** Waits for the capture loop to hand real samples to the logger, independent of the consumer. */
+    fun awaitInputChunks(count: Int = 1) {
+        awaitUntil("$count input chunks") { log.inputChunks >= count }
+    }
+
+    fun restartOutcomes(): List<String> = log.outcomes("mic.restart", "outcome")
+
+    fun restartDelays(): List<Long> = log.ofKind("mic.restart")
+        .filter { log.string(it, "outcome") == "scheduled" }
+        .map { log.long(it, "delay_ms") }
+
+    /** The delay each restart attempt must wait, in order. */
+    fun expectedDelays(): List<Long> = AudioStreamManager.RESTART_DELAYS_MS.toList()
+
+    /** Asserts the whole rig is quiescent: no live source, no held effect, no stopped watcher. */
+    fun assertNoLeaks() {
+        awaitUntil("capture to end") { !manager.isCapturing() }
+        for (source in factory.sources) {
+            check(source.releaseCount.get() >= 1) { "${source.label} was never released" }
+            check(source.stopCount.get() == source.startCount.get()) {
+                "${source.label} stop=${source.stopCount.get()} start=${source.startCount.get()}"
+            }
+        }
+        for (effect in effects) {
+            check(effect.openCount == 0) { "${effect.name} still holds ${effect.openCount} handles" }
+        }
+        check(watchers.openCount == 0) { "silence watchers still open=${watchers.openCount}" }
+    }
+}

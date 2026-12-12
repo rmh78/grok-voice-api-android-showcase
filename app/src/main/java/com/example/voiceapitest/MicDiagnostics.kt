@@ -90,6 +90,9 @@ internal class MicHealthMonitor {
 
     fun markError() = update { errorLatched = true }
 
+    /** Drops the latched error after a deliberate stop, so the chip follows the mute switch again. */
+    fun clearError() = update { errorLatched = false }
+
     fun reset() = update {
         connected = false
         muted = false
@@ -234,6 +237,23 @@ internal class MicCaptureWatch(
             bytes = bytes,
             durationMs = (atMs - startedAt).coerceAtLeast(0),
         )
+    }
+
+    /**
+     * Keeps the session totals and the consecutive read-error count but drops the per-stream fault
+     * state, so a replacement `AudioRecord` does not inherit the dead stream's stall window. The stall
+     * clock restarts from [atMs] so a replacement that never delivers still reports a stall.
+     */
+    fun restart(atMs: Long) {
+        synchronized(lock) {
+            lastChunkAt = atMs
+            lastStallAt = atMs
+            stalled = false
+            zeroSince = null
+            zeroChunks = 0
+            silent = false
+            silentSince = null
+        }
     }
 
     private companion object {
@@ -403,6 +423,37 @@ internal class MicDiagnostics(
         val event = watch.onChunk(samples, atMs) ?: return null
         emitWatchEvent(event)
         return event
+    }
+
+    /**
+     * Logs a replacement `AudioRecord` for a capture that is still open, so the `mic.open` fields are
+     * always followed by the restart line that explains why the session id changed.
+     */
+    fun reopened(info: MicOpenInfo, attempt: Int, atMs: Long) {
+        synchronized(lock) {
+            silenced = false
+            watch.restart(atMs)
+        }
+        emit("mic.open", info.fields() + mapOf("reopened" to true, "attempt" to attempt))
+    }
+
+    /**
+     * One line per restart attempt and per restart outcome. [code] is the `read` return value that
+     * triggered it; `delay_ms` is the backoff that precedes the attempt.
+     */
+    fun restart(attempt: Int, maxAttempts: Int, delayMs: Long, code: Int, outcome: String) {
+        emit(
+            "mic.restart",
+            buildMap {
+                put("attempt", attempt)
+                put("max_attempts", maxAttempts)
+                put("delay_ms", delayMs)
+                put("reason", "read_error")
+                put("code", code)
+                put("name", readErrorName(code))
+                put("outcome", outcome)
+            },
+        )
     }
 
     fun tick(atMs: Long): MicWatchEvent.Stall? {

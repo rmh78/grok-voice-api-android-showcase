@@ -113,15 +113,63 @@ internal class AudioPipelineState<C, P> {
         }
     }
 
-    fun takeCaptureDeviceIfStopping(epoch: Int): C? = synchronized(lock) {
-        if (capturePhase != Phase.Stopping || captureEpoch != epoch) {
+    /**
+     * Hands the running device to the capture loop so it can retire a failed source itself.
+     * Returns null when the phase is no longer [Phase.Running] for [epoch], which is exactly what an
+     * intentional [beginStopCapture] looks like from the loop, so a stop is never mistaken for a fault.
+     */
+    fun claimCaptureDevice(epoch: Int): C? = synchronized(lock) {
+        if (capturePhase != Phase.Running || captureEpoch != epoch) {
             null
         } else {
             val device = captureDevice
             captureDevice = null
-            captureThread = null
             device
         }
+    }
+
+    /** Publishes a replacement device for a still-running capture so [beginStopCapture] can stop it. */
+    fun installCaptureDevice(epoch: Int, device: C): Boolean = synchronized(lock) {
+        if (capturePhase != Phase.Running || captureEpoch != epoch) {
+            false
+        } else {
+            captureDevice = device
+            true
+        }
+    }
+
+    /**
+     * Ends the capture loop: returns the device the loop still owns, and leaves the phase [Phase.Idle]
+     * unless a [beginStopCapture] owns the transition. An own-claimed device is already detached, so the
+     * loop releases it exactly once.
+     */
+    fun finishCaptureLoop(epoch: Int): C? = synchronized(lock) {
+        if (captureEpoch != epoch) return null
+        val device = captureDevice
+        when (capturePhase) {
+            Phase.Running -> {
+                captureDevice = null
+                captureThread = null
+                capturePhase = Phase.Idle
+                lock.notifyAll()
+                device
+            }
+            Phase.Stopping -> {
+                if (device != null) {
+                    captureDevice = null
+                    captureThread = null
+                    capturePhase = Phase.Idle
+                    lock.notifyAll()
+                }
+                device
+            }
+            else -> null
+        }
+    }
+
+    /** True while a [beginStopCapture] has claimed the phase, so tests can wait for it deterministically. */
+    fun isCaptureStopping(): Boolean = synchronized(lock) {
+        capturePhase == Phase.Stopping
     }
 
     fun finishStopCapture(epoch: Int) {

@@ -36,6 +36,7 @@ internal enum class AudioFocusSignal {
     SessionStarted,
     CaptureStarted,
     CaptureEnded,
+    CaptureStopped,
     PlaybackStarted,
     PlaybackEnded,
     SessionEnded,
@@ -134,6 +135,7 @@ private fun decideAudioFocus(
     }
     AudioFocusSignal.PlaybackEnded,
     AudioFocusSignal.CaptureEnded,
+    AudioFocusSignal.CaptureStopped,
     -> if (otherAudioActive || hold == AudioFocusHold.Released) {
         hold to AudioFocusCommand.Keep
     } else {
