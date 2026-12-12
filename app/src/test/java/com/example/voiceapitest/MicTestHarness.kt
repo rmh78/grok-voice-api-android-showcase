@@ -41,19 +41,25 @@ internal class RecordingVoiceLog : VoiceSessionLogger {
 
     fun string(line: CapturedLine, name: String): String? = line.fields[name] as String?
 
+    fun bool(line: CapturedLine, name: String): Boolean? = line.fields[name] as Boolean?
+
     fun outcomes(kind: String, name: String): List<String> =
         ofKind(kind).mapNotNull { string(it, name) }
 }
 
 /**
  * A [MicSource] whose every read is decided by the test. [stop] and [release] wake a blocked read with
- * `ERROR_INVALID_OPERATION`, which mirrors how a stopped `AudioRecord` returns from a blocking read.
+ * `ERROR_INVALID_OPERATION`, which mirrors how a stopped `AudioRecord` returns from a blocking read —
+ * including the wedged TinyALSA / emulator `virtio-snd` case where the read never returns a code until
+ * something stops the record.
  */
 internal class ScriptedMicSource(
     val label: String,
     override val audioSessionId: Int,
 ) : MicSource {
-    private val queued = LinkedBlockingQueue<Int>()
+    private class Feed(val count: Int, val zero: Boolean)
+
+    private val queued = LinkedBlockingQueue<Any>()
 
     val startCount = AtomicInteger()
     val startAttempts = AtomicInteger()
@@ -69,7 +75,12 @@ internal class ScriptedMicSource(
     var failStart = false
 
     fun feedSamples(count: Int = 1) {
-        repeat(count) { queued.put(SAMPLES) }
+        repeat(count) { queued.put(Feed(SAMPLES, zero = false)) }
+    }
+
+    /** All-zero PCM, i.e. what a muted host mic or a dead emulator capture delivers. */
+    fun feedSilence(count: Int = 1) {
+        repeat(count) { queued.put(Feed(SAMPLES, zero = true)) }
     }
 
     fun feedError(code: Int) {
@@ -99,11 +110,18 @@ internal class ScriptedMicSource(
 
     override fun read(buffer: FloatArray, offset: Int, size: Int): Int {
         if (released) return ERROR_INVALID_OPERATION
+        // Blocks until the test feeds a read or something stops/releases the source, which is exactly
+        // how a wedged `AudioRecord.read` behaves.
         val next = queued.take()
-        if (next < 0) return next
-        val count = minOf(next, size)
+        if (next is Int) return next
+        val feed = next as Feed
+        val count = minOf(feed.count, size)
         for (index in 0 until count) {
-            buffer[offset + index] = AUDIBLE_SAMPLE * ((index % 5) + 1)
+            buffer[offset + index] = if (feed.zero) {
+                0f
+            } else {
+                AUDIBLE_SAMPLE * ((index % 5) + 1)
+            }
         }
         return count
     }
@@ -259,6 +277,36 @@ internal object QuietWatchdog : MicWatchdog {
     override fun stop() = Unit
 }
 
+/**
+ * Watchdog the test ticks by hand. Nothing fires on its own, so a stall only happens when the test
+ * says so, and [stopCount] proves no watcher survived a stop or a restart.
+ */
+internal class ManualMicWatchdog : MicWatchdog {
+    private val lock = Any()
+    private var tick: (() -> Unit)? = null
+    private val stops = AtomicInteger()
+
+    val running: Boolean get() = synchronized(lock) { tick != null }
+
+    val stopCount: Int get() = stops.get()
+
+    override fun start(onTick: () -> Unit) {
+        synchronized(lock) { tick = onTick }
+    }
+
+    override fun stop() {
+        synchronized(lock) { tick = null }
+        stops.incrementAndGet()
+    }
+
+    /** Runs one watchdog tick; returns false when no watchdog is running. */
+    fun tick(): Boolean {
+        val current = synchronized(lock) { tick } ?: return false
+        current()
+        return true
+    }
+}
+
 /** Fails the test instead of hanging when an expected capture transition never arrives. */
 internal fun awaitUntil(
     message: String,
@@ -275,12 +323,16 @@ internal fun awaitUntil(
 
 /**
  * Everything one capture session needs: the real [AudioStreamManager] with scripted sources, a gated
- * backoff, counted effects and watchers, and a capturing NDJSON sink.
+ * backoff, counted effects and watchers, and a capturing NDJSON sink. [clock] and [watchdog] are
+ * injectable so the stall and digital-zero watchdogs can be driven deterministically.
  */
 internal class MicRig(
     val sleeper: GatedSleeper = GatedSleeper(gateOpen = true),
     val factory: ScriptedMicFactory = ScriptedMicFactory(),
     val log: RecordingVoiceLog = RecordingVoiceLog(),
+    val watchdog: MicWatchdog = QuietWatchdog,
+    val clock: () -> Long = { System.currentTimeMillis() },
+    watch: MicCaptureWatch = MicCaptureWatch(),
 ) {
     val effects = listOf(
         CountingEffectSource("AcousticEchoCanceler"),
@@ -293,12 +345,13 @@ internal class MicRig(
     val manager = AudioStreamManager(
         voiceLog = log,
         silenceWatcher = watchers,
-        watchdog = QuietWatchdog,
-        clock = { System.currentTimeMillis() },
+        watchdog = watchdog,
+        clock = clock,
         micSourceFactory = factory,
         sleeper = sleeper,
         captureEffects = CaptureEffectSession(effects, { _, _, _ -> }),
         encodePcm = { chunk -> "pcm-${chunk.size}" },
+        micWatch = watch,
     )
 
     /**

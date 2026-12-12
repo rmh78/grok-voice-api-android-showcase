@@ -97,12 +97,62 @@ class AudioFocusTest {
     }
 
     @Test
-    fun transientAndPermanentLossStopAudioAndDuckDoesNot() {
+    fun transientLossSuspendsWithoutSurrenderingTheRequest() {
+        val platform = RecordingFocus()
+        val coordinator = AudioFocusCoordinator(platform)
+        coordinator.onSignal(AudioFocusSignal.SessionStarted)
+        coordinator.onSignal(AudioFocusSignal.FocusSuspended)
+        assertEquals("a suspension must keep the request", listOf("request"), platform.calls)
+        // A second suspension callback for the same event must not touch the request either.
+        coordinator.onSignal(AudioFocusSignal.FocusSuspended)
+        assertEquals(listOf("request"), platform.calls)
+        coordinator.onSignal(AudioFocusSignal.SessionEnded)
+        assertEquals(listOf("request", "abandon"), platform.calls)
+    }
+
+    @Test
+    fun anExplicitCaptureEndDuringASuspensionReleasesTheRequest() {
+        val platform = RecordingFocus()
+        val coordinator = AudioFocusCoordinator(platform)
+        coordinator.onSignal(AudioFocusSignal.SessionStarted)
+        coordinator.onSignal(AudioFocusSignal.FocusSuspended)
+        // This is the user muting mid-suspension: nothing will resume, so the request goes back.
+        coordinator.onSignal(AudioFocusSignal.CaptureEnded)
+        assertEquals(listOf("request", "abandon"), platform.calls)
+    }
+
+    @Test
+    fun playbackDrainingDuringASuspensionKeepsTheHold() {
+        val platform = RecordingFocus()
+        val coordinator = AudioFocusCoordinator(platform, microphoneActive = { false })
+        coordinator.onSignal(AudioFocusSignal.SessionStarted)
+        coordinator.onSignal(AudioFocusSignal.FocusSuspended)
+        coordinator.onSignal(AudioFocusSignal.PlaybackEnded)
+        assertEquals(listOf("request"), platform.calls)
+    }
+
+    @Test
+    fun permanentLossAbandonsTheRequest() {
+        val platform = RecordingFocus()
+        val coordinator = AudioFocusCoordinator(platform)
+        coordinator.onSignal(AudioFocusSignal.SessionStarted)
+        coordinator.onSignal(AudioFocusSignal.FocusLost)
+        assertEquals(listOf("request", "abandon"), platform.calls)
+        // A second loss callback for the same event must not abandon twice.
+        coordinator.onSignal(AudioFocusSignal.FocusLost)
+        assertEquals(listOf("request", "abandon"), platform.calls)
+    }
+
+    @Test
+    fun focusEffectsDistinguishPermanentLossFromTransientAndDuck() {
         assertEquals(FocusLossEffect.StopAudio, focusLossEffect(PlatformFocusChange.Loss))
-        assertEquals(FocusLossEffect.StopAudio, focusLossEffect(PlatformFocusChange.LossTransient))
+        assertEquals(FocusLossEffect.Suspend, focusLossEffect(PlatformFocusChange.LossTransient))
         assertEquals(FocusLossEffect.None, focusLossEffect(PlatformFocusChange.Duck))
         assertEquals(FocusLossEffect.None, focusLossEffect(PlatformFocusChange.Gain))
         assertEquals(FocusLossEffect.None, focusLossEffect(PlatformFocusChange.Other))
+        assertEquals("stop_audio", focusLossEffectName(FocusLossEffect.StopAudio))
+        assertEquals("suspend", focusLossEffectName(FocusLossEffect.Suspend))
+        assertEquals("none", focusLossEffectName(FocusLossEffect.None))
     }
 
     private class RecordingFocus(var grant: Boolean = true) : AudioFocusPlatform {

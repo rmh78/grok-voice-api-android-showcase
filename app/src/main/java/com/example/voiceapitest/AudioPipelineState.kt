@@ -128,6 +128,13 @@ internal class AudioPipelineState<C, P> {
         }
     }
 
+    /**
+     * The live capture device, so a stall watchdog can unblock it. Null while no capture runs and
+     * also while a [beginStopCapture] holds the phase, which is what keeps the watchdog from
+     * touching a device the stopper already owns.
+     */
+    fun currentCaptureDevice(): C? = synchronized(lock) { captureDevice }
+
     /** Publishes a replacement device for a still-running capture so [beginStopCapture] can stop it. */
     fun installCaptureDevice(epoch: Int, device: C): Boolean = synchronized(lock) {
         if (capturePhase != Phase.Running || captureEpoch != epoch) {

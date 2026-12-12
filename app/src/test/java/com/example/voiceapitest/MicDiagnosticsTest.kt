@@ -236,7 +236,7 @@ class MicDiagnosticsTest {
             focus.filter { it.string("event") == "callback" }.map { it.string("change") },
         )
         assertEquals(
-            listOf("stop_audio", "stop_audio", "none", "none"),
+            listOf("stop_audio", "suspend", "none", "none"),
             focus.filter { it.string("event") == "callback" }.map { it.string("effect") },
         )
         assertEquals("false", focus.last().getValue("held").jsonPrimitive.content)

@@ -116,6 +116,24 @@ class VoiceApiClient internal constructor(
     @Volatile
     private var greetingSent = false
 
+    /**
+     * Set when a transient focus loss paused a capture the user still wants. Cleared by an explicit
+     * mute, by a disconnect and by the resume itself, so a later `AUDIOFOCUS_GAIN` can never switch a
+     * microphone the user turned off back on.
+     */
+    @Volatile
+    private var resumeAfterFocus = false
+
+    /** Which focus event the session already handled, so the platform's two callbacks cannot repeat it. */
+    private enum class FocusState {
+        None,
+        Suspended,
+        Lost,
+    }
+
+    @Volatile
+    private var focusState = FocusState.None
+
     private val _status = MutableStateFlow("")
     val status: StateFlow<String> = _status
 
@@ -145,6 +163,8 @@ class VoiceApiClient internal constructor(
     fun connect() {
         greetingSent = false
         micIntent = MicIntent.Listen
+        resumeAfterFocus = false
+        focusState = FocusState.None
         _lastTool.value = ""
         Log.i(LOG_TAG, "connect")
         micHealth.reset()
@@ -375,9 +395,84 @@ class VoiceApiClient internal constructor(
         }
     }
 
-    internal fun onAudioFocusLost() {
-        val underruns = audioManager.playbackUnderrunCount()
+    internal fun onAudioFocusLost() = handleFocusLoss()
+
+    /**
+     * Every `OnAudioFocusChangeListener` callback, logged before the loss handler runs. A transient
+     * loss pauses capture and remembers that the user still wants to talk; a permanent loss stops the
+     * session's audio for good; `AUDIOFOCUS_GAIN` is the only event that may reopen the microphone.
+     */
+    internal fun onPlatformFocusChange(change: PlatformFocusChange) {
+        micDiagnostics.focusCallback(change)
+        when (change) {
+            PlatformFocusChange.Loss -> handleFocusLoss()
+            PlatformFocusChange.LossTransient -> handleFocusSuspend()
+            PlatformFocusChange.Gain -> handleFocusGain()
+            PlatformFocusChange.Duck,
+            PlatformFocusChange.Other,
+            -> Unit
+        }
+    }
+
+    /**
+     * A notification, a call or another app took focus temporarily. Capture is stopped so the other
+     * app owns the microphone, but the session, the socket and the user's intent to talk all survive:
+     * [resumeAfterFocus] is what [handleFocusGain] uses to reopen capture by itself.
+     */
+    private fun handleFocusSuspend() {
+        if (focusState == FocusState.Lost) return
+        focusState = FocusState.Suspended
+        // The user's intent decides whether this is a pause or a mute: only a session that is really
+        // listening is suspended, and only that session resumes on gain.
+        val wantsMicrophone = _isSpeakActive.value && micIntent == MicIntent.Listen && isConnected.value
+        resumeAfterFocus = wantsMicrophone
+        micHealth.setSuspended(wantsMicrophone)
+        // Registered before the audio is interrupted: stopping playback makes the engine report
+        // `PlaybackEnded`, which must be recognised as part of the suspension and not as the end of
+        // the session's audio.
+        audioFocus.onSignal(AudioFocusSignal.FocusSuspended)
+        interruptAudioForFocus()
+        // The microphone comes back on its own, so the capture intent is deliberately not cleared.
+        if (wantsMicrophone) publishStatus(FOCUS_SUSPENDED_STATUS)
+    }
+
+    /** Focus came back. Reopens a capture only when the suspension paused one the user still wants. */
+    private fun handleFocusGain() {
+        val suspended = focusState == FocusState.Suspended
+        focusState = FocusState.None
+        micHealth.setSuspended(false)
+        micHealth.setFocusLost(false)
+        val resume = suspended && resumeAfterFocus
+        resumeAfterFocus = false
+        if (!resume) return
+        if (!isConnected.value || micIntent != MicIntent.Listen) return
+        if (audioManager.isCapturing()) return
+        openMicrophone()
+    }
+
+    /**
+     * A permanent loss: another app now owns the audio for good, so capture and playback stop, the
+     * request is abandoned, and nothing may reopen the microphone except the user tapping Unmute.
+     * The second callback the platform sends for the same loss is a no-op.
+     */
+    private fun handleFocusLoss() {
+        if (focusState == FocusState.Lost) return
+        focusState = FocusState.Lost
+        resumeAfterFocus = false
+        micHealth.setSuspended(false)
         micHealth.setFocusLost(true)
+        val underruns = interruptAudioForFocus()
+        micIntent = MicIntent.Muted
+        _isSpeakActive.value = false
+        voiceLog.markSilenced(false)
+        audioFocus.onSignal(AudioFocusSignal.FocusLost)
+        publishStatus(FOCUS_LOST_STATUS)
+        Log.i(LOG_TAG, "audio focus lost for good underruns=$underruns")
+    }
+
+    /** Stops capture and playback for a focus change, and closes the reply that was cut short. */
+    private fun interruptAudioForFocus(): Int {
+        val underruns = audioManager.playbackUnderrunCount()
         try {
             audioManager.stopCapture()
             audioManager.stopPlayback()
@@ -385,22 +480,7 @@ class VoiceApiClient internal constructor(
             Log.e(LOG_TAG, "audio focus loss stop failed type=${error.javaClass.simpleName}")
         }
         voiceLog.finishOutput(underruns)
-        voiceLog.markSilenced(false)
-        audioFocus.onSignal(AudioFocusSignal.FocusLost)
-    }
-
-    /** Every `OnAudioFocusChangeListener` callback, logged before the loss handler runs. */
-    internal fun onPlatformFocusChange(change: PlatformFocusChange) {
-        micDiagnostics.focusCallback(change)
-        when (change) {
-            PlatformFocusChange.Loss,
-            PlatformFocusChange.LossTransient,
-            -> micHealth.setFocusLost(true)
-            PlatformFocusChange.Gain -> micHealth.setFocusLost(false)
-            PlatformFocusChange.Duck,
-            PlatformFocusChange.Other,
-            -> Unit
-        }
+        return underruns
     }
 
     internal fun sendToolCallResponse(result: ToolResult) {
@@ -459,6 +539,8 @@ class VoiceApiClient internal constructor(
     ) {
         credentialConnect.disconnect()
         toolCallBatch.reset()
+        resumeAfterFocus = false
+        focusState = FocusState.None
         audioManager.stopCapture()
         val underruns = audioManager.playbackUnderrunCount()
         audioManager.stopPlayback()
@@ -487,16 +569,25 @@ class VoiceApiClient internal constructor(
 
     fun startSpeak() {
         micIntent = MicIntent.Listen
+        focusState = FocusState.None
+        // The user just asked for the microphone, so any pending focus resume is superseded by this
+        // explicit start; a later AUDIOFOCUS_GAIN must not open a second capture.
+        resumeAfterFocus = false
+        micHealth.setSuspended(false)
         micHealth.setMuted(false)
-        if (_isSpeakActive.value) return
+        // `isSpeakActive` alone is not enough: a focus suspension leaves it true while capture is
+        // stopped, so returning here would strand the session and lose the auto-resume.
+        if (_isSpeakActive.value && audioManager.isCapturing()) return
         openMicrophone()
     }
 
     fun stopSpeak() {
         micIntent = MicIntent.Muted
+        // An explicit mute is a user decision, so neither a pending focus resume nor a latched capture
+        // error may outlive it: the chip follows the mute switch and a later AUDIOFOCUS_GAIN stays quiet.
+        resumeAfterFocus = false
+        micHealth.setSuspended(false)
         micHealth.setMuted(true)
-        // An explicit mute is a user decision, so a latched capture error must not outlive it; the
-        // chip follows the mute switch again until the next capture reports a real fault.
         micHealth.clearError()
         audioManager.stopCapture()
         _isSpeakActive.value = false
@@ -513,6 +604,8 @@ class VoiceApiClient internal constructor(
     private fun onCaptureFailed() {
         Log.w(LOG_TAG, "Audio capture gave up on the microphone")
         micIntent = MicIntent.Muted
+        resumeAfterFocus = false
+        micHealth.setSuspended(false)
         micHealth.markError()
         _isSpeakActive.value = false
         publishError(MIC_FAILED_STATUS)
@@ -521,6 +614,9 @@ class VoiceApiClient internal constructor(
 
     private fun ensureListening() {
         if (micIntent != MicIntent.Listen || _isSpeakActive.value) return
+        // A session update that lands during a focus suspension must not take the microphone back from
+        // the app that currently owns the audio; AUDIOFOCUS_GAIN resumes capture instead.
+        if (focusState == FocusState.Suspended) return
         openMicrophone()
     }
 
@@ -622,6 +718,8 @@ class VoiceApiClient internal constructor(
         private const val LOG_TAG = "VoiceApiClient"
         private const val CLOSE_REASON = "Voice Agent deactivated"
         private const val MIC_FAILED_STATUS = "Microphone stopped"
+        private const val FOCUS_SUSPENDED_STATUS = "Mic paused by another app"
+        private const val FOCUS_LOST_STATUS = "Audio focus taken"
         private const val GREETING_INSTRUCTIONS =
             "Begrüße den Nutzer einmal in einem kurzen, natürlichen deutschen Satz als Sprachassistent im Auto. " +
                 "Erwähne kurz, dass du Bildschirme wechseln oder den aktuellen Bildschirm analysieren kannst. " +

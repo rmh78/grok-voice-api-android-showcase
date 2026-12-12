@@ -86,6 +86,11 @@ internal val idleMicConditions: StateFlow<MicCaptureConditions> =
  * A `read <= 0` from the microphone is retried with a bounded backoff before capture is given up.
  * Each attempt opens a fresh [MicSource]; the failed one is stopped, released and detached first so
  * neither a later [stopCapture] nor the next attempt can touch a released source.
+ *
+ * A `read` that never returns is a different fault: TinyALSA and the emulator's `virtio-snd` can block
+ * forever without a code, which no backoff can reach. The stall watchdog therefore stops the wedged
+ * source itself, which is what wakes the blocking read; the loop then sees a fault and takes the very
+ * same bounded restart path.
  */
 internal class AudioStreamManager internal constructor(
     private val voiceLog: VoiceSessionLogger = NoOpVoiceSessionLogger,
@@ -98,13 +103,41 @@ internal class AudioStreamManager internal constructor(
         Log.w(LOG_TAG, captureEffectFailure(name, stage, error))
     },
     private val encodePcm: (FloatArray) -> String = ::float32ToPcm16Base64,
+    micWatch: MicCaptureWatch = MicCaptureWatch(),
 ) : AudioEngine {
     private val pipeline = AudioPipelineState<MicSource, AudioTrack>()
-    private val micDiagnostics = MicDiagnostics(emit = voiceLog::log)
+    private val micDiagnostics = MicDiagnostics(emit = voiceLog::log, watch = micWatch)
 
     /** Set while the capture thread sits in a backoff sleep, so [stopCapture] can interrupt it. */
     @Volatile
     private var backoffThread: Thread? = null
+
+    /**
+     * The source the stall watchdog already stopped. Remembered by identity so the capture loop does
+     * not stop (and log a second failure for) a source that is already down.
+     */
+    @Volatile
+    private var stalledSource: MicSource? = null
+
+    /**
+     * Sources that have already been stopped. The stall watchdog, the capture loop and
+     * [stopCapture] can race for the same `AudioRecord`, and a second `stop` on a released record is
+     * an `IllegalStateException` in the log at best; this makes every stop exactly once. Cleared when
+     * a capture session begins, so a long-lived app cannot accumulate dead records.
+     */
+    private val stoppedSources: MutableSet<MicSource> =
+        java.util.Collections.newSetFromMap(java.util.IdentityHashMap())
+
+    /** Stops [source] unless something already did, which is what makes the stop paths idempotent. */
+    private fun stopOnce(source: MicSource) {
+        val first = synchronized(stoppedSources) { stoppedSources.add(source) }
+        if (!first) return
+        try {
+            source.stop()
+        } catch (error: IllegalStateException) {
+            Log.w(LOG_TAG, "AudioRecord.stop failed type=${error.javaClass.simpleName}")
+        }
+    }
 
     override var onPlaybackIdle: (() -> Unit)? = null
 
@@ -184,14 +217,12 @@ internal class AudioStreamManager internal constructor(
         // A restart parked in its backoff must abort now instead of opening a source after stop.
         backoffThread?.let { it.interrupt() }
         val source = stopping.device
-        try {
-            source?.stop()
-        } catch (error: IllegalStateException) {
-            Log.w(LOG_TAG, "AudioRecord.stop failed type=${error.javaClass.simpleName}")
-        }
+        stalledSource = null
+        // [stopOnce] makes this safe even when the stall watchdog already stopped this exact record.
+        source?.let(::stopOnce)
         stopping.thread?.join()
         captureEffects.release(stopping.epoch)
-        source?.release()
+        source?.let(::releaseSource)
         pipeline.finishStopCapture(stopping.epoch)
         endMicSession()
         audioLevel.value = 0f
@@ -268,8 +299,9 @@ internal class AudioStreamManager internal constructor(
                     // Claiming the device distinguishes an intentional stop, which wakes a blocked read
                     // with a negative code, from a source that died while capture is expected open.
                     val failed = pipeline.claimCaptureDevice(epoch) ?: break
-                    recordMicReadError(read)
-                    when (val outcome = restartCapture(epoch, failed, read, restartsUsed)) {
+                    val stalled = failed === stalledSource
+                    stalledSource = null
+                    when (val outcome = restartCapture(epoch, failed, read, restartsUsed, stalled)) {
                         is CaptureRestart.Recovered -> {
                             source = outcome.source
                             restartsUsed = outcome.attempts
@@ -290,6 +322,9 @@ internal class AudioStreamManager internal constructor(
                 }
                 if (!pipeline.captureOpen(epoch)) break
                 restartsUsed = 0
+                // Real data arrived after a watchdog stop that lost the race, so this source is healthy
+                // again: a later fault on it is a genuine read error, not the stall already logged.
+                stalledSource = null
                 val data = floatBuffer.copyOf(read)
 
                 var sum = 0.0
@@ -343,13 +378,19 @@ internal class AudioStreamManager internal constructor(
      * Bounded backoff restart of a capture whose source returned [code]. The failed source is fully
      * detached before the first sleep, so neither this restart nor a concurrent [stopCapture] can
      * touch it again. Returns the live replacement, or why recovery stopped.
+     *
+     * [stalled] marks a read the stall watchdog had to unblock: the `mic.stall` line is already
+     * logged, so the restart is tagged with the `stall` reason instead of a second read error.
      */
     private fun restartCapture(
         epoch: Int,
         failed: MicSource,
         code: Int,
         used: Int,
+        stalled: Boolean,
     ): CaptureRestart {
+        val reason = if (stalled) RESTART_REASON_STALL else RESTART_REASON_READ_ERROR
+        if (!stalled) recordMicReadError(code)
         detachFailedSource(epoch, failed)
         var attempts = used
         while (attempts < MAX_RESTART_ATTEMPTS) {
@@ -361,6 +402,7 @@ internal class AudioStreamManager internal constructor(
                 maxAttempts = MAX_RESTART_ATTEMPTS,
                 delayMs = delayMs,
                 code = code,
+                reason = reason,
                 outcome = RESTART_SCHEDULED,
             )
             if (!awaitBackoff(delayMs) || !pipeline.captureOpen(epoch)) {
@@ -369,6 +411,7 @@ internal class AudioStreamManager internal constructor(
                     maxAttempts = MAX_RESTART_ATTEMPTS,
                     delayMs = delayMs,
                     code = code,
+                    reason = reason,
                     outcome = RESTART_ABORTED,
                 )
                 return CaptureRestart.Aborted
@@ -385,6 +428,7 @@ internal class AudioStreamManager internal constructor(
                             maxAttempts = MAX_RESTART_ATTEMPTS,
                             delayMs = delayMs,
                             code = code,
+                            reason = reason,
                             outcome = RESTART_SUCCEEDED,
                         )
                         return CaptureRestart.Recovered(opened.source, attempt)
@@ -394,6 +438,7 @@ internal class AudioStreamManager internal constructor(
                         maxAttempts = MAX_RESTART_ATTEMPTS,
                         delayMs = delayMs,
                         code = code,
+                        reason = reason,
                         outcome = RESTART_ABORTED,
                     )
                     return CaptureRestart.Aborted
@@ -408,6 +453,7 @@ internal class AudioStreamManager internal constructor(
                     maxAttempts = MAX_RESTART_ATTEMPTS,
                     delayMs = delayMs,
                     code = code,
+                    reason = reason,
                     outcome = RESTART_ABORTED,
                 )
                 return CaptureRestart.Aborted
@@ -419,6 +465,7 @@ internal class AudioStreamManager internal constructor(
                 maxAttempts = MAX_RESTART_ATTEMPTS,
                 delayMs = delayMs,
                 code = code,
+                reason = reason,
                 outcome = if (failure == MicFailure.PermissionDenied) RESTART_EXHAUSTED else RESTART_FAILED,
             )
             if (failure == MicFailure.PermissionDenied) return CaptureRestart.Exhausted
@@ -428,6 +475,7 @@ internal class AudioStreamManager internal constructor(
             maxAttempts = MAX_RESTART_ATTEMPTS,
             delayMs = 0L,
             code = code,
+            reason = reason,
             outcome = RESTART_EXHAUSTED,
         )
         return CaptureRestart.Exhausted
@@ -480,7 +528,8 @@ internal class AudioStreamManager internal constructor(
     /**
      * Retires the source that failed before any backoff sleeps, so neither this restart nor a
      * concurrent [stopCapture] can touch a released source again. Publishing `active=false` also lets
-     * a successful restart clear the latched capture error on the mic chip.
+     * a successful restart clear the latched capture error on the mic chip. The stop is idempotent, so
+     * a source the stall watchdog already stopped is only released here.
      */
     private fun detachFailedSource(epoch: Int, failed: MicSource) {
         stopSilenceWatcher()
@@ -512,6 +561,10 @@ internal class AudioStreamManager internal constructor(
             micOpen = true
             micCloseReason = MIC_REASON_LOOP_EXIT
         }
+        stalledSource = null
+        // A new session starts from a clean slate: every record from the previous one is already
+        // detached and released, so nothing can race a stop for them any more.
+        synchronized(stoppedSources) { stoppedSources.clear() }
         micDiagnostics.captureStarted(openInfo(source), atMs = clock())
         publishMicConditions(MicCaptureConditions(active = true))
         startSilenceWatcher(source.audioSessionId)
@@ -529,6 +582,7 @@ internal class AudioStreamManager internal constructor(
             micCloseReason = MIC_REASON_LOOP_EXIT
         }
         if (!pipeline.captureOpen(epoch)) return false
+        stalledSource = null
         micDiagnostics.reopened(openInfo(source), attempt = attempt, atMs = clock())
         publishMicConditions(MicCaptureConditions(active = true))
         startSilenceWatcher(source.audioSessionId)
@@ -561,10 +615,28 @@ internal class AudioStreamManager internal constructor(
             if (micWatchdogRunning) return
             micWatchdogRunning = true
         }
-        watchdog.start {
-            micDiagnostics.tick(clock())?.let { stall ->
-                Log.w(LOG_TAG, "AudioRecord stall gapMs=${stall.gapMs}")
-            }
+        watchdog.start(::onWatchdogTick)
+    }
+
+    /**
+     * One watchdog tick. The `mic.stall` diagnostic is passive; this tick's recover step is active:
+     * it stops the wedged source so its blocked `read` returns and the capture loop enters the
+     * bounded restart path. A source that is already down, or a captured chunk that landed in the
+     * meantime, is left alone.
+     */
+    private fun onWatchdogTick() {
+        // A tick that was already in flight when the session ended or restarted must not touch the next
+        // record, and must not log a stall for it either.
+        if (!synchronized(micLock) { micWatchdogRunning }) return
+        micDiagnostics.tick(clock()) { stall ->
+            Log.w(LOG_TAG, "AudioRecord stall gapMs=${stall.gapMs}")
+            if (!micDiagnostics.isStalled()) return@tick false
+            val device = pipeline.currentCaptureDevice() ?: return@tick false
+            if (device === stalledSource) return@tick false
+            stalledSource = device
+            // Stopping the record from here is what unblocks a `read` that will never return a code.
+            stopOnce(device)
+            true
         }
     }
 
@@ -708,11 +780,7 @@ internal class AudioStreamManager internal constructor(
     }
 
     private fun stopAndRelease(source: MicSource) {
-        try {
-            source.stop()
-        } catch (error: IllegalStateException) {
-            Log.w(LOG_TAG, "AudioRecord.stop failed type=${error.javaClass.simpleName}")
-        }
+        stopOnce(source)
         releaseSource(source)
     }
 
@@ -778,6 +846,8 @@ internal class AudioStreamManager internal constructor(
         internal val RESTART_DELAYS_MS = longArrayOf(150L, 400L, 1_000L)
         internal const val MAX_RESTART_ATTEMPTS = 3
 
+        private const val RESTART_REASON_READ_ERROR = "read_error"
+        private const val RESTART_REASON_STALL = "stall"
         private const val RESTART_SCHEDULED = "scheduled"
         private const val RESTART_SUCCEEDED = "succeeded"
         private const val RESTART_FAILED = "failed"

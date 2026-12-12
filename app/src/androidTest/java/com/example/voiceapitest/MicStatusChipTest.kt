@@ -49,6 +49,27 @@ class MicStatusChipTest {
     }
 
     @Test
+    fun transientFocusLossShowsSuspendedWithAResumeHint() {
+        show(micHealth = MicHealthState.Suspended)
+        composeRule.onNodeWithText("Mic: Suspended").assertIsDisplayed()
+        composeRule.onNodeWithText("Paused for audio focus - resumes automatically").assertIsDisplayed()
+    }
+
+    @Test
+    fun digitalSilenceChipExplainsTheHostMicHint() {
+        show(micHealth = MicHealthState.Silent)
+        composeRule.onNodeWithText("Mic: Silent").assertIsDisplayed()
+        composeRule.onNodeWithText("All-zero PCM - check the host/emulator mic").assertIsDisplayed()
+    }
+
+    @Test
+    fun anActiveChipShowsNoHint() {
+        show(micHealth = MicHealthState.Active)
+        composeRule.onNodeWithText("Mic: Active").assertIsDisplayed()
+        composeRule.onNodeWithText("All-zero PCM - check the host/emulator mic").assertDoesNotExist()
+    }
+
+    @Test
     fun captureFailureShowsError() {
         show(micHealth = MicHealthState.Error)
         composeRule.onNodeWithText("Mic: Error").assertIsDisplayed()

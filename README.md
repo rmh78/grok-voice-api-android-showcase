@@ -23,14 +23,19 @@ The client uses model `grok-voice-3.0` and voice `liora`. The realtime socket is
   that mentions screen switching and screen analysis. It is sent once per connection.
 - **Session lifecycle.** `onStop` disconnects the session, except during a configuration change, where
   the `ViewModel` keeps the socket alive. The app answers server `ping` events with `pong`, holds and
-  releases audio focus around capture and playback, and stops audio when focus is lost.
+  releases audio focus around capture and playback, pauses capture on a transient focus loss and
+  resumes it on `AUDIOFOCUS_GAIN`, and stops audio for good when focus is lost permanently.
+- **Mic watchdog.** A capture that stops delivering data is actively recovered instead of only logged:
+  a blocked `read` is unblocked after 750 ms and a stream of digital zeros raises a clear hint after
+  2 s, so a notification, a call, or an emulator without a host mic is visible and recoverable.
 - **Dark Studio Split UI.** An adaptive layout in the current Studio dark theme: a vertical split
   (app stage on top, Voice Inspector below) for compact portrait windows under 600 dp wide, a
   side-by-side split everywhere else, including landscape phones and tablets. The Voice Inspector keeps
   its controls pinned above the transcript scroll and shows an 18-bar input level meter, the session
   status with a short session badge, a live microphone chip (`Mic: Active`, `Muted`, `Silent`,
-  `Silenced`, `Focus lost`, `Error`, and a subtle `Off` when disconnected), and the last tool Grok
-  called. The four demo screens (Home, Favorites, Settings, Music) are restyled for this layout.
+  `Silenced`, `Suspended`, `Focus lost`, `Error`, and a subtle `Off` when disconnected) with a short
+  hint for the states where the user can act, and the last tool Grok called. The four demo screens
+  (Home, Favorites, Settings, Music) are restyled for this layout.
 
 ## Use cases
 
@@ -147,6 +152,19 @@ ends capture on its own: the app replaces the `AudioRecord` behind `mic.restart`
 `150`/`400`/`1000` ms) and only gives up — `Mic: Error`, mic button back to **Unmute** — once those
 three attempts are exhausted.
 
+A `read` that never returns is recovered too: after 750 ms without progress the stall watchdog stops the
+wedged `AudioRecord` itself (TinyALSA and the emulator's `virtio-snd` block indefinitely), which unblocks
+the read and reuses the same `mic.restart` ladder with `reason:stall`. Digital zeros are surfaced rather
+than hidden: once a capture has delivered strictly zero PCM for 2 s the chip turns `Mic: Silent` and shows
+*check the host/emulator mic*, and the first non-zero frame clears it again. Quiet but non-zero room audio
+never counts as silence.
+
+Audio focus is recovered as well. `AUDIOFOCUS_LOSS_TRANSIENT` pauses capture, keeps the focus request and
+shows `Mic: Suspended`; `AUDIOFOCUS_GAIN` reopens the microphone automatically. Muting or disconnecting
+during the pause cancels that resume, so a later gain never switches the mic back on by itself. A permanent
+`AUDIOFOCUS_LOSS` stops capture and playback, abandons the request and leaves the mic button on **Unmute**.
+`AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK` arrives as `effect:none` because the app does not duck its own audio.
+
 A microphone that never starts is reported for what it is: `Microphone permission is missing` only
 when `RECORD_AUDIO` was denied (`SecurityException`), `Microphone could not be initialized` when
 `getMinBufferSize` returns an error code, the format is unsupported, or the record stays
@@ -170,8 +188,9 @@ Debug builds write a per-session NDJSON log through `DebugVoiceSessionLogger`; r
 - **Microphone diagnostics:** `mic.open` (sample rate, channel/encoding, buffer sizes, audio source,
   audio session id, `AudioRecord` state/recording state, capture-effect availability and attachment),
   `mic.close` (reason, chunks, bytes, duration), `mic.read_error` (return code and consecutive count),
-  `mic.restart` (attempt, max_attempts, delay_ms, reason, code, outcome), `mic.stall` (no chunk for
-  more than 750 ms, repeated at most every 2 s), `mic.silent` (digital-zero PCM for 2 s, plus the
+  `mic.restart` (attempt, max_attempts, delay_ms, `reason` `read_error`/`stall`, code, outcome),
+  `mic.stall` (no chunk for more than 750 ms, repeated at most every 2 s; `recovery:stop_source` marks
+  the tick that actually stopped the wedged record), `mic.silent` (digital-zero PCM for 2 s, plus the
   `silent:false` line when audio resumes) and `mic.silenced` (API 29+
   `AudioRecordingCallback.isClientSilenced` transitions for our session).
 - **Capture restarts:** a `read <= 0` while capture is expected open emits `mic.read_error` and then
@@ -180,10 +199,13 @@ Debug builds write a per-session NDJSON log through `DebugVoiceSessionLogger`; r
   consecutive attempts; a healthy chunk resets the counter, and a successful attempt logs a fresh
   `mic.open` line with `reopened:true` and the new audio session id. `aborted` means a
   `stopCapture()`/`disconnect()` won the race during the backoff, and `exhausted` ends capture with
-  `mic.close` (`reason:read_error`), a `Mic: Error` chip and the mic button back on **Unmute**.
+  `mic.close` (`reason:read_error`), a `Mic: Error` chip and the mic button back on **Unmute**. A
+  stalled `read` that the watchdog had to unblock takes the same ladder with `reason:stall`.
 - **Audio focus:** `focus.change` logs every request result (`granted`/`denied`), every
   `OnAudioFocusChangeListener` callback (`AUDIOFOCUS_LOSS`, `AUDIOFOCUS_LOSS_TRANSIENT`,
-  `AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK`, `AUDIOFOCUS_GAIN`) and abandonment.
+  `AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK`, `AUDIOFOCUS_GAIN`) with the `effect` it caused
+  (`stop_audio`, `suspend` or `none`) and abandonment. A transient loss keeps the focus request so the
+  following gain can resume capture; only a permanent loss abandons it.
 - **Audio summaries:** `audio.in` aggregates 2-second windows (chunks, bytes, `rms_max`, `rms_avg`,
   `zero_chunks`, `non_zero_chunks`, `max_read_gap_ms`, `silenced`).
   `audio.out` summarises each reply (deltas, bytes, `audio_ms`, `wall_ms`, `max_gap_ms`, `underruns`).
