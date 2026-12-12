@@ -25,6 +25,17 @@ val StudioOnTertiary = Color(0xFF243040)
 val StudioTertiaryContainer = Color(0xFF323C4C)
 val StudioOnTertiaryContainer = Color(0xFFD5DEEA)
 
+// Showcase accents for the demo tiles that Grok's screen analysis must name.
+val StudioRed = Color(0xFFD8453F)
+val StudioRedEdge = Color(0xFFFF9A8F)
+val StudioRedInk = Color(0xFFFFF1EF)
+val StudioBlue = Color(0xFF2F6FE0)
+val StudioBlueEdge = Color(0xFF8FB8FF)
+val StudioBlueInk = Color(0xFFEFF5FF)
+val StudioGreen = Color(0xFF2BB35B)
+val StudioGreenEdge = Color(0xFF8FE3AB)
+val StudioGreenInk = Color(0xFFECFDF1)
+
 val StudioBackgroundLight = Color(0xFFF5F7FB)
 val StudioCardLight = Color(0xFFFFFFFF)
 val StudioCardRaisedLight = Color(0xFFE7EDF4)
