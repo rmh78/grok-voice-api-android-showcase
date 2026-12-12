@@ -189,6 +189,58 @@ class VoiceSessionLoggerTest {
     }
 
     @Test
+    fun inputWindowCountsZeroChunksGapsAndSilencing() = withTempDir { dir ->
+        var now = 10_000L
+        val logger = logger(dir, clock = { now })
+        logger.start(24_000)
+        logger.recordInput(FloatArray(4) { 0f })
+        now = 10_300L
+        logger.markSilenced(true)
+        logger.recordInput(FloatArray(4) { 0.5f })
+        now = 10_900L
+        logger.recordInput(FloatArray(4) { 0f })
+        now = 12_100L
+        logger.recordInput(FloatArray(4) { 0f })
+        now = 12_150L
+        logger.markSilenced(false)
+        logger.recordInput(FloatArray(4) { 0f })
+        now = 12_200L
+        logger.stop("client", 0)
+
+        val windows = lines(logFile(dir)).filter { it.string("kind") == "audio.in" }
+        assertEquals(2, windows.size)
+        assertEquals(3L, windows[0].longValue("chunks"))
+        assertEquals(2L, windows[0].longValue("zero_chunks"))
+        assertEquals(1L, windows[0].longValue("non_zero_chunks"))
+        assertEquals(600L, windows[0].longValue("max_read_gap_ms"))
+        assertEquals("true", windows[0].getValue("silenced").jsonPrimitive.content)
+        assertEquals(2L, windows[1].longValue("chunks"))
+        assertEquals(0L, windows[1].longValue("non_zero_chunks"))
+        assertEquals(50L, windows[1].longValue("max_read_gap_ms"))
+        assertEquals("false", windows[1].getValue("silenced").jsonPrimitive.content)
+    }
+
+    @Test
+    fun aHealthyWindowReportsNoZeroChunksAndAShortGap() = withTempDir { dir ->
+        var now = 0L
+        val logger = logger(dir, clock = { now })
+        logger.start(24_000)
+        logger.recordInput(FloatArray(4) { 0.4f })
+        now = 100L
+        logger.recordInput(FloatArray(4) { 0.2f })
+        now = 200L
+        logger.recordInput(FloatArray(4) { 0.3f })
+        logger.flushInput()
+        logger.flush()
+
+        val window = lines(logFile(dir)).single { it.string("kind") == "audio.in" }
+        assertEquals(0L, window.longValue("zero_chunks"))
+        assertEquals(3L, window.longValue("non_zero_chunks"))
+        assertEquals(100L, window.longValue("max_read_gap_ms"))
+        assertEquals("false", window.getValue("silenced").jsonPrimitive.content)
+    }
+
+    @Test
     fun summarizesOutputTimingAndUnderruns() = withTempDir { dir ->
         var now = 1_000L
         val logger = logger(dir, clock = { now })

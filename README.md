@@ -28,8 +28,9 @@ The client uses model `grok-voice-3.0` and voice `liora`. The realtime socket is
   (app stage on top, Voice Inspector below) for compact portrait windows under 600 dp wide, a
   side-by-side split everywhere else, including landscape phones and tablets. The Voice Inspector keeps
   its controls pinned above the transcript scroll and shows an 18-bar input level meter, the session
-  status with a short session badge, and the last tool Grok called. The four demo screens (Home,
-  Favorites, Settings, Music) are restyled for this layout.
+  status with a short session badge, a live microphone chip (`Mic: Active`, `Muted`, `Silent`,
+  `Silenced`, `Focus lost`, `Error`, and a subtle `Off` when disconnected), and the last tool Grok
+  called. The four demo screens (Home, Favorites, Settings, Music) are restyled for this layout.
 
 ## Use cases
 
@@ -138,6 +139,11 @@ The emulator microphone is flaky; see [issue #1](https://github.com/rmh78/grok-v
 
   Start when you see `threadLoop: entering standby`.
 
+The Voice Inspector mic chip and the `mic.*` NDJSON lines show *why* the microphone is quiet:
+`Mic: Silent` with `mic.silent` means the host mic delivers digital zeros (`adb emu avd hostmicoff`),
+`Mic: Silenced` with `mic.silenced` means the OS muted our capture session, and a `mic.stall` or
+`mic.read_error` line means `AudioRecord.read` stopped returning data.
+
 ## Debug session logging
 
 Debug builds write a per-session NDJSON log through `DebugVoiceSessionLogger`; release builds get
@@ -151,7 +157,17 @@ Debug builds write a per-session NDJSON log through `DebugVoiceSessionLogger`; r
   milliseconds) and `kind`.
 - **Kinds:** `start`, `ws.connecting`, `ws.open`, `token.ok`, `client`, `server`, `audio.in`,
   `audio.out.first`, `audio.out`, `play.stop`, `ws.close`, `stop` and `error`.
-- **Audio summaries:** `audio.in` aggregates 2-second windows (chunks, bytes, `rms_max`, `rms_avg`).
+- **Microphone diagnostics:** `mic.open` (sample rate, channel/encoding, buffer sizes, audio source,
+  audio session id, `AudioRecord` state/recording state, capture-effect availability and attachment),
+  `mic.close` (reason, chunks, bytes, duration), `mic.read_error` (return code and consecutive count),
+  `mic.stall` (no chunk for more than 750 ms, repeated at most every 2 s), `mic.silent` (digital-zero
+  PCM for 2 s, plus the `silent:false` line when audio resumes) and `mic.silenced` (API 29+
+  `AudioRecordingCallback.isClientSilenced` transitions for our session).
+- **Audio focus:** `focus.change` logs every request result (`granted`/`denied`), every
+  `OnAudioFocusChangeListener` callback (`AUDIOFOCUS_LOSS`, `AUDIOFOCUS_LOSS_TRANSIENT`,
+  `AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK`, `AUDIOFOCUS_GAIN`) and abandonment.
+- **Audio summaries:** `audio.in` aggregates 2-second windows (chunks, bytes, `rms_max`, `rms_avg`,
+  `zero_chunks`, `non_zero_chunks`, `max_read_gap_ms`, `silenced`).
   `audio.out` summarises each reply (deltas, bytes, `audio_ms`, `wall_ms`, `max_gap_ms`, `underruns`).
 - **Redaction:** bearer tokens, `xai-` keys and raw base64 audio never reach the file; secret-looking
   keys are replaced with `[redacted]`.

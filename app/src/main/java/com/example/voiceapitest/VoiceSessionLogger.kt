@@ -27,6 +27,8 @@ internal interface VoiceSessionLogger {
 
     fun recordOutputDelta(byteCount: Int, underrunCount: Int) = Unit
 
+    fun markSilenced(silenced: Boolean) = Unit
+
     fun finishOutput(underrunCount: Int) = Unit
 
     fun stop(by: String, underrunCount: Int) = Unit
@@ -103,6 +105,7 @@ internal class DebugVoiceSessionLogger(
     private var flushArmed = false
     private var speechStoppedAt: Long? = null
     private var output = OutputTurn()
+    private var silenced = false
 
     override var sessionId: String? = null
         private set
@@ -115,6 +118,7 @@ internal class DebugVoiceSessionLogger(
                 sampleRate = if (targetRate > 0) targetRate else AudioStreamManager.SAMPLE_RATE
                 input.reset()
                 speechStoppedAt = null
+                silenced = false
                 output = OutputTurn()
                 sessionId = acceptSessionId(sessionIds())
                 startedAt = at
@@ -134,9 +138,18 @@ internal class DebugVoiceSessionLogger(
             val at = clock()
             val closed = synchronized(lock) {
                 ensureSessionLocked(at)
-                input.add(samples, at)
+                input.add(samples, at, silenced)
             }
             if (closed != null) emit("audio.in", closed, at)
+        }
+    }
+
+    override fun markSilenced(silenced: Boolean) {
+        guarded {
+            synchronized(lock) {
+                this.silenced = silenced
+                input.markSilenced(silenced)
+            }
         }
     }
 
@@ -286,19 +299,27 @@ private class AudioInputWindow(
     private var samples = 0
     private var rmsMax = 0.0
     private var rmsWeighted = 0.0
+    private var zeroChunks = 0
+    private var maxReadGapMs = 0L
+    private var lastChunkAt: Long? = null
+    private var silenced = false
 
-    fun add(pcm: FloatArray, atMs: Long): Map<String, Any?>? {
+    fun add(pcm: FloatArray, atMs: Long, silenced: Boolean): Map<String, Any?>? {
         if (pcm.isEmpty()) return null
         val start = origin
         if (start != null && atMs - start >= windowMs && chunks > 0) {
             val closed = snapshot()
             reset(atMs)
-            accumulate(pcm)
+            accumulate(pcm, atMs, silenced)
             return closed
         }
         if (origin == null) origin = atMs
-        accumulate(pcm)
+        accumulate(pcm, atMs, silenced)
         return null
+    }
+
+    fun markSilenced(silenced: Boolean) {
+        this.silenced = silenced
     }
 
     fun flush(): Map<String, Any?>? {
@@ -319,9 +340,12 @@ private class AudioInputWindow(
         samples = 0
         rmsMax = 0.0
         rmsWeighted = 0.0
+        zeroChunks = 0
+        maxReadGapMs = 0L
+        lastChunkAt = null
     }
 
-    private fun accumulate(pcm: FloatArray) {
+    private fun accumulate(pcm: FloatArray, atMs: Long, silenced: Boolean) {
         val level = rms(pcm)
         val count = pcm.size
         chunks += 1
@@ -329,6 +353,13 @@ private class AudioInputWindow(
         bytes += count * 2
         if (level > rmsMax) rmsMax = level
         rmsWeighted += level * count
+        if (level == 0.0) zeroChunks += 1
+        lastChunkAt?.let { previous ->
+            val gap = (atMs - previous).coerceAtLeast(0)
+            if (gap > maxReadGapMs) maxReadGapMs = gap
+        }
+        if (silenced) this.silenced = true
+        lastChunkAt = atMs
     }
 
     private fun snapshot(): Map<String, Any?> {
@@ -338,6 +369,10 @@ private class AudioInputWindow(
             "bytes" to bytes,
             "rms_max" to rmsMax,
             "rms_avg" to average,
+            "zero_chunks" to zeroChunks,
+            "non_zero_chunks" to (chunks - zeroChunks),
+            "max_read_gap_ms" to maxReadGapMs,
+            "silenced" to silenced,
         )
     }
 }

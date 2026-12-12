@@ -30,16 +30,38 @@ class VoiceApiClient internal constructor(
     private val debugApiKey: String = BuildConfig.XAI_API_KEY,
     audio: AudioEngine? = null,
     private val voiceLog: VoiceSessionLogger = NoOpVoiceSessionLogger,
+    silenceWatcher: (Int) -> RecordingSilenceWatcher = { RecordingSilenceWatcher.None },
 ) {
-    private val audioManager = audio ?: AudioStreamManager(voiceLog)
+    private val audioManager = audio ?: AudioStreamManager(
+        voiceLog = voiceLog,
+        silenceWatcher = silenceWatcher,
+    )
+    private val micDiagnostics = MicDiagnostics(emit = voiceLog::log)
+    private val focusDiagnostics = object : AudioFocusDiagnostics {
+        override fun focusRequested(granted: Boolean) {
+            micDiagnostics.focusRequested(granted)
+            if (!granted) micHealth.setFocusLost(true)
+        }
+
+        override fun focusAbandoned() = micDiagnostics.focusAbandoned()
+    }
+    private val micHealth = MicHealthMonitor()
     private val audioFocus = AudioFocusCoordinator(
         platform = audioFocusPlatform,
         microphoneActive = { audioManager.isCapturing() },
         playbackActive = { audioManager.isPlaybackActive() },
+        diagnostics = focusDiagnostics,
     )
+
+    val micHealthState: StateFlow<MicHealthState> = micHealth.state
 
     init {
         audioManager.onPlaybackIdle = { audioFocus.onSignal(AudioFocusSignal.PlaybackEnded) }
+        micHealth.setConnected(false)
+        audioManager.setMicConditionListener { conditions ->
+            micHealth.setConditions(conditions)
+            publishSilenced(conditions.silenced)
+        }
     }
 
     private val sessionLock = Any()
@@ -121,6 +143,7 @@ class VoiceApiClient internal constructor(
         micIntent = MicIntent.Listen
         _lastTool.value = ""
         Log.i(LOG_TAG, "connect")
+        micHealth.reset()
         voiceLog.start(SAMPLE_RATE)
         credentialConnect.connect()
     }
@@ -244,6 +267,7 @@ class VoiceApiClient internal constructor(
             ServerEvent.SessionUpdated -> {
                 logEvent(event.type, messageChars)
                 _isConnected.value = true
+                micHealth.setConnected(true)
                 publishStatus("Connected")
                 ensureListening()
                 if (!greetingSent) {
@@ -349,6 +373,7 @@ class VoiceApiClient internal constructor(
 
     internal fun onAudioFocusLost() {
         val underruns = audioManager.playbackUnderrunCount()
+        micHealth.setFocusLost(true)
         try {
             audioManager.stopCapture()
             audioManager.stopPlayback()
@@ -356,7 +381,22 @@ class VoiceApiClient internal constructor(
             Log.e(LOG_TAG, "audio focus loss stop failed type=${error.javaClass.simpleName}")
         }
         voiceLog.finishOutput(underruns)
+        voiceLog.markSilenced(false)
         audioFocus.onSignal(AudioFocusSignal.FocusLost)
+    }
+
+    /** Every `OnAudioFocusChangeListener` callback, logged before the loss handler runs. */
+    internal fun onPlatformFocusChange(change: PlatformFocusChange) {
+        micDiagnostics.focusCallback(change)
+        when (change) {
+            PlatformFocusChange.Loss,
+            PlatformFocusChange.LossTransient,
+            -> micHealth.setFocusLost(true)
+            PlatformFocusChange.Gain -> micHealth.setFocusLost(false)
+            PlatformFocusChange.Duck,
+            PlatformFocusChange.Other,
+            -> Unit
+        }
     }
 
     internal fun sendToolCallResponse(result: ToolResult) {
@@ -434,6 +474,8 @@ class VoiceApiClient internal constructor(
         greetingSent = false
         _isConnected.value = false
         _isSpeakActive.value = false
+        micHealth.reset()
+        publishSilenced(false)
         publishStatus("Disconnected")
         _userTranscript.value = ""
         _lastTool.value = ""
@@ -441,12 +483,14 @@ class VoiceApiClient internal constructor(
 
     fun startSpeak() {
         micIntent = MicIntent.Listen
+        micHealth.setMuted(false)
         if (_isSpeakActive.value) return
         openMicrophone()
     }
 
     fun stopSpeak() {
         micIntent = MicIntent.Muted
+        micHealth.setMuted(true)
         audioManager.stopCapture()
         _isSpeakActive.value = false
         publishStatus("Finished conversation")
@@ -471,14 +515,24 @@ class VoiceApiClient internal constructor(
         }
         if (sampleRate == 0) {
             publishError("Microphone permission is missing")
+            micHealth.markError()
             _isSpeakActive.value = false
             return
         }
+        micHealth.setMuted(false)
+        micHealth.setFocusLost(false)
+        // Keep whatever the engine already reported during startCapture (early silenced/silent/error)
+        // instead of overwriting it with a blank active condition.
+        micHealth.setConditions(audioManager.micConditions.value.copy(active = true))
         audioFocus.onSignal(AudioFocusSignal.CaptureStarted)
         _isSpeakActive.value = true
         publishStatus("Ready to speak")
         _transcript.value = ""
         _userTranscript.value = ""
+    }
+
+    private fun publishSilenced(silenced: Boolean) {
+        voiceLog.markSilenced(silenced)
     }
 
     private fun configureSession(ws: WebSocket) {

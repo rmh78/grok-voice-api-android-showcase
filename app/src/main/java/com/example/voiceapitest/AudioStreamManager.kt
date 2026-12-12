@@ -46,6 +46,12 @@ internal interface AudioEngine {
 
     var onPlaybackIdle: (() -> Unit)?
 
+    /** Live capture health for the mic chip; capture-free engines leave the default idle flow. */
+    val micConditions: StateFlow<MicCaptureConditions>
+        get() = idleMicConditions
+
+    fun setMicConditionListener(listener: ((MicCaptureConditions) -> Unit)?) = Unit
+
     fun startCapture(onAudioData: (String) -> Unit): Int
 
     fun stopCapture()
@@ -65,28 +71,52 @@ internal interface AudioEngine {
     fun playbackUnderrunCount(): Int = 0
 }
 
+internal val idleMicConditions: StateFlow<MicCaptureConditions> =
+    MutableStateFlow(MicCaptureConditions.Idle)
+
 class AudioStreamManager internal constructor(
     private val voiceLog: VoiceSessionLogger = NoOpVoiceSessionLogger,
+    private val silenceWatcher: (Int) -> RecordingSilenceWatcher = { RecordingSilenceWatcher.None },
+    private val watchdog: MicWatchdog = ThreadMicWatchdog(),
+    private val clock: () -> Long = { System.currentTimeMillis() },
 ) : AudioEngine {
     private val pipeline = AudioPipelineState<AudioRecord, AudioTrack>()
     private val captureEffects = CaptureEffectSession(AndroidCaptureEffects.sources) { name, stage, error ->
         Log.w(LOG_TAG, captureEffectFailure(name, stage, error))
     }
+    private val micDiagnostics = MicDiagnostics(emit = voiceLog::log)
 
     override var onPlaybackIdle: (() -> Unit)? = null
 
     override val audioLevel: MutableStateFlow<Float> = MutableStateFlow(0f)
 
+    private val mutableMicConditions = MutableStateFlow(MicCaptureConditions.Idle)
+
+    override val micConditions: StateFlow<MicCaptureConditions> = mutableMicConditions
+
+    private var micConditionListener: ((MicCaptureConditions) -> Unit)? = null
+
+    override fun setMicConditionListener(listener: ((MicCaptureConditions) -> Unit)?) {
+        micConditionListener = listener
+        listener?.invoke(mutableMicConditions.value)
+    }
+
+    private val micLock = Any()
+    private var micSilenceWatcher: RecordingSilenceWatcher = RecordingSilenceWatcher.None
+    private var micWatchdogRunning = false
+    private var micOpen = false
+    private var micCloseReason = MIC_REASON_LOOP_EXIT
     private var notifyingIdle = false
 
     /** @return [SAMPLE_RATE] when capture is running, or 0 when RECORD_AUDIO is denied. */
     override fun startCapture(onAudioData: (String) -> Unit): Int {
         val epoch = pipeline.beginStartCapture() ?: return SAMPLE_RATE
-        val record = buildRecord()
-        if (record == null) {
+        val built = buildRecord()
+        if (built == null) {
             pipeline.abortStartCapture(epoch)
             return 0
         }
+        val record = built.record
         var published = false
         try {
             captureEffects.attach(epoch, record.audioSessionId)
@@ -94,14 +124,17 @@ class AudioStreamManager internal constructor(
                 record.startRecording()
             } catch (error: IllegalStateException) {
                 captureEffects.release(epoch)
+                micDiagnostics.captureFailed(openInfo(built), error.javaClass.simpleName)
                 record.release()
                 pipeline.abortStartCapture(epoch)
                 Log.w(LOG_TAG, "AudioRecord.start failed type=${error.javaClass.simpleName}")
                 return 0
             }
             val thread = Thread({ captureLoop(epoch, record, onAudioData) }, "voice-capture")
+            beginMicSession(built)
             published = pipeline.completeStartCapture(epoch, record, thread)
             if (!published) {
+                endMicSession()
                 captureEffects.release(epoch)
                 stopAndRelease(record)
                 return 0
@@ -116,6 +149,7 @@ class AudioStreamManager internal constructor(
     override fun stopCapture() {
         val stopping = pipeline.beginStopCapture() ?: return
         if (stopping.thread === Thread.currentThread()) return
+        synchronized(micLock) { micCloseReason = MIC_REASON_STOP }
         val record = stopping.device
         try {
             record?.stop()
@@ -126,6 +160,7 @@ class AudioStreamManager internal constructor(
         captureEffects.release(stopping.epoch)
         record?.release()
         pipeline.finishStopCapture(stopping.epoch)
+        endMicSession()
         audioLevel.value = 0f
         Log.d(LOG_TAG, "Audio capture stopped")
     }
@@ -190,7 +225,11 @@ class AudioStreamManager internal constructor(
 
             while (pipeline.captureOpen(epoch)) {
                 val read = record.read(floatBuffer, 0, BUFFER_SIZE, AudioRecord.READ_BLOCKING)
-                if (read <= 0) break
+                val at = clock()
+                if (read <= 0) {
+                    recordMicReadError(read)
+                    break
+                }
                 if (!pipeline.captureOpen(epoch)) break
                 val data = floatBuffer.copyOf(read)
 
@@ -199,6 +238,7 @@ class AudioStreamManager internal constructor(
                 val rms = sqrt(sum / read)
                 audioLevel.value = rms.toFloat()
                 voiceLog.recordInput(data)
+                micDiagnostics.chunk(data, at)?.let(::publishMicWatchEvent)
 
                 audioBuffer.add(data)
                 totalSamples += read
@@ -235,9 +275,126 @@ class AudioStreamManager internal constructor(
                 captureEffects.release(epoch)
                 stopAndRelease(owned)
                 pipeline.finishStopCapture(epoch)
+                endMicSession()
                 audioLevel.value = 0f
+            } else {
+                endMicSession()
             }
         }
+    }
+
+    private fun recordMicReadError(code: Int) {
+        synchronized(micLock) { micCloseReason = MIC_REASON_READ_ERROR }
+        micDiagnostics.readError(code)
+        Log.w(LOG_TAG, "AudioRecord.read failed code=$code name=${readErrorName(code)}")
+        publishMicConditions(micConditions.value.copy(error = true))
+    }
+
+    private fun beginMicSession(built: BuiltRecord) {
+        synchronized(micLock) {
+            micOpen = true
+            micCloseReason = MIC_REASON_LOOP_EXIT
+        }
+        micDiagnostics.captureStarted(openInfo(built), atMs = clock())
+        publishMicConditions(MicCaptureConditions(active = true))
+        startSilenceWatcher(built.record.audioSessionId)
+        startWatchdog()
+    }
+
+    private fun endMicSession() {
+        val reason = synchronized(micLock) {
+            if (!micOpen) return
+            micOpen = false
+            micCloseReason
+        }
+        stopWatchdog()
+        stopSilenceWatcher()
+        micDiagnostics.captureStopped(reason, atMs = clock())
+        publishMicConditions(MicCaptureConditions.Idle)
+    }
+
+    private fun startWatchdog() {
+        synchronized(micLock) {
+            if (micWatchdogRunning) return
+            micWatchdogRunning = true
+        }
+        watchdog.start {
+            micDiagnostics.tick(clock())?.let { stall ->
+                Log.w(LOG_TAG, "AudioRecord stall gapMs=${stall.gapMs}")
+            }
+        }
+    }
+
+    private fun stopWatchdog() {
+        val running = synchronized(micLock) {
+            val was = micWatchdogRunning
+            micWatchdogRunning = false
+            was
+        }
+        if (running) watchdog.stop()
+    }
+
+    private fun startSilenceWatcher(sessionId: Int) {
+        val watcher = silenceWatcher(sessionId)
+        synchronized(micLock) { micSilenceWatcher = watcher }
+        watcher.start { silenced ->
+            if (!pipeline.isCapturing()) return@start
+            micDiagnostics.silencedChanged(silenced, sessionId)
+            publishMicConditions(micConditions.value.copy(silenced = silenced))
+        }
+    }
+
+    private fun stopSilenceWatcher() {
+        val watcher = synchronized(micLock) {
+            val held = micSilenceWatcher
+            micSilenceWatcher = RecordingSilenceWatcher.None
+            held
+        }
+        watcher.stop()
+    }
+
+    private fun publishMicWatchEvent(event: MicWatchEvent) {
+        if (event is MicWatchEvent.Silent) Log.w(LOG_TAG, "AudioRecord reports digital silence")
+        val next = micConditions.value.apply(event) ?: return
+        publishMicConditions(next)
+    }
+
+    private fun publishMicConditions(conditions: MicCaptureConditions) {
+        if (mutableMicConditions.value == conditions) return
+        mutableMicConditions.value = conditions
+        micConditionListener?.invoke(conditions)
+    }
+
+    private fun openInfo(built: BuiltRecord): MicOpenInfo {
+        val record = built.record
+        val state = try {
+            audioRecordStateName(record.state)
+        } catch (_: IllegalStateException) {
+            "UNKNOWN"
+        }
+        val recordingState = try {
+            audioRecordingStateName(record.recordingState)
+        } catch (_: IllegalStateException) {
+            "UNKNOWN"
+        }
+        val sessionId = try {
+            record.audioSessionId
+        } catch (_: IllegalStateException) {
+            0
+        }
+        return MicOpenInfo(
+            sampleRate = SAMPLE_RATE,
+            channels = "CHANNEL_IN_MONO",
+            encoding = "ENCODING_PCM_FLOAT",
+            bufferBytes = built.bufferBytes,
+            minBufferBytes = built.minBufferBytes,
+            audioSource = "VOICE_COMMUNICATION",
+            sessionId = sessionId,
+            state = state,
+            recordingState = recordingState,
+            effectsAvailable = captureEffects.availability(),
+            effectsAttached = captureEffects.attachedNames(),
+        )
     }
 
     private fun playLoop(epoch: Int) {
@@ -324,14 +481,15 @@ class AudioStreamManager internal constructor(
         }
     }
 
-    private fun buildRecord(): AudioRecord? {
+    private fun buildRecord(): BuiltRecord? {
         val minBufferSize = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_FLOAT
         )
+        val bufferBytes = minBufferSize * 2
         return try {
-            AudioRecord.Builder()
+            val record = AudioRecord.Builder()
                 .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
                 .setAudioFormat(
                     AudioFormat.Builder()
@@ -340,8 +498,9 @@ class AudioStreamManager internal constructor(
                         .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
                         .build()
                 )
-                .setBufferSizeInBytes(minBufferSize * 2)
+                .setBufferSizeInBytes(bufferBytes)
                 .build()
+            BuiltRecord(record, minBufferSize, bufferBytes)
         } catch (denied: SecurityException) {
             Log.w(LOG_TAG, "RECORD_AUDIO is not granted", denied)
             null
@@ -383,10 +542,19 @@ class AudioStreamManager internal constructor(
         override fun play() = track.play()
     }
 
+    private class BuiltRecord(
+        val record: AudioRecord,
+        val minBufferBytes: Int,
+        val bufferBytes: Int,
+    )
+
     companion object {
         private const val LOG_TAG = "AudioStreamManager"
         private const val CHUNK_DURATION_MS = 100
         private const val BUFFER_SIZE = 4096
+        private const val MIC_REASON_STOP = "stop"
+        private const val MIC_REASON_READ_ERROR = "read_error"
+        private const val MIC_REASON_LOOP_EXIT = "loop_exit"
         const val SAMPLE_RATE = 24000
     }
 }

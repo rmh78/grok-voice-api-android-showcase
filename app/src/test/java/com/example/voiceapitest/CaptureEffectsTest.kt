@@ -192,6 +192,31 @@ class CaptureEffectsTest {
         )
     }
 
+    @Test
+    fun availabilityAndAttachedNamesDescribeTheLastAttach() {
+        val kept = FakeHandle()
+        val session = CaptureEffectSession(
+            listOf(
+                FakeSource("AcousticEchoCanceler", handle = kept),
+                FakeSource("NoiseSuppressor", available = false, handle = FakeHandle()),
+                FakeSource("AutomaticGainControl", availableError = IllegalArgumentException("avail")),
+            ),
+            RecordingLogger(),
+        )
+
+        session.attach(1, 11)
+
+        assertEquals(
+            mapOf(
+                "AcousticEchoCanceler" to true,
+                "NoiseSuppressor" to false,
+                "AutomaticGainControl" to false,
+            ),
+            session.availability(),
+        )
+        assertEquals(listOf("AcousticEchoCanceler"), session.attachedNames())
+    }
+
     private fun session(vararg sources: CaptureEffectSource): CaptureEffectSession =
         CaptureEffectSession(sources.toList(), RecordingLogger())
 
