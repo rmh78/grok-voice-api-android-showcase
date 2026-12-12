@@ -11,10 +11,17 @@ import androidx.annotation.RequiresApi
 internal class AndroidAudioFocus(
     context: Context,
     private val onLoss: () -> Unit,
+    private val onFocusChange: (PlatformFocusChange) -> Unit = {},
 ) : AudioFocusPlatform {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val listener = AudioManager.OnAudioFocusChangeListener { change ->
-        if (focusLossEffect(platformChange(change)) != FocusLossEffect.StopAudio) return@OnAudioFocusChangeListener
+        val platformChange = platformChange(change)
+        try {
+            onFocusChange(platformChange)
+        } catch (error: RuntimeException) {
+            Log.e(LOG_TAG, "audio focus observer failed type=${error.javaClass.simpleName}")
+        }
+        if (focusLossEffect(platformChange) != FocusLossEffect.StopAudio) return@OnAudioFocusChangeListener
         try {
             onLoss()
         } catch (error: RuntimeException) {

@@ -43,14 +43,21 @@ class VoiceSessionViewModel @JvmOverloads constructor(
     private val dumps: UiTreeDumpJob
 
     init {
-        val platform = AndroidAudioFocus(application) { client.onAudioFocusLost() }
+        val focus = AndroidAudioFocus(
+            context = application,
+            onLoss = { client.onAudioFocusLost() },
+            onFocusChange = { change -> client.onPlatformFocusChange(change) },
+        )
         client = VoiceApiClient(
             handleToolCall = { name, args, callId ->
                 session.dispatch(UiToolCall(name, args, callId))
             },
-            audioFocusPlatform = platform,
+            audioFocusPlatform = focus,
             bearerTokenProvider = bearerTokenProvider,
             voiceLog = voiceLog,
+            silenceWatcher = { audioSessionId ->
+                recordingSilenceWatcher(application, audioSessionId)
+            },
         )
         dumps = UiTreeDumpJob(
             scope = dumpScope,
@@ -67,6 +74,9 @@ class VoiceSessionViewModel @JvmOverloads constructor(
 
     val isSpeakActive: StateFlow<Boolean>
         get() = client.isSpeakActive
+
+    val micHealth: StateFlow<MicHealthState>
+        get() = client.micHealthState
 
     val status: StateFlow<String>
         get() = client.status

@@ -28,9 +28,11 @@ internal class CaptureEffectSession(
     private val lock = Any()
     private var heldEpoch = NO_EPOCH
     private var handles = emptyList<HeldEffect>()
+    private var availability = emptyMap<String, Boolean>()
 
     fun attach(epoch: Int, sessionId: Int) {
-        val enabled = open(sessionId)
+        val probing = LinkedHashMap<String, Boolean>(sources.size)
+        val enabled = open(sessionId, probing)
         var stale = false
         val displaced = synchronized(lock) {
             if (heldEpoch != NO_EPOCH && epoch < heldEpoch) {
@@ -40,11 +42,18 @@ internal class CaptureEffectSession(
                 val previous = handles
                 heldEpoch = epoch
                 handles = enabled
+                availability = probing
                 previous
             }
         }
         releaseAll(if (stale) enabled else displaced)
     }
+
+    /** Effect names that are currently attached and enabled for the held epoch. */
+    fun attachedNames(): List<String> = synchronized(lock) { handles.map { it.name } }
+
+    /** Availability probed during the last successful [attach], for the `mic.open` diagnostic. */
+    fun availability(): Map<String, Boolean> = synchronized(lock) { availability }
 
     fun release(epoch: Int) {
         val held = synchronized(lock) {
@@ -57,23 +66,29 @@ internal class CaptureEffectSession(
         releaseAll(held)
     }
 
-    private fun open(sessionId: Int): List<HeldEffect> {
+    private fun open(sessionId: Int, probing: MutableMap<String, Boolean>): List<HeldEffect> {
         val enabled = ArrayList<HeldEffect>(sources.size)
         for (source in sources) {
+            val available = probe(source, probing)
+            if (!available) continue
             val handle = openOne(source, sessionId) ?: continue
             enabled.add(HeldEffect(source.name, handle))
         }
         return enabled
     }
 
-    private fun openOne(source: CaptureEffectSource, sessionId: Int): CaptureEffectHandle? {
+    private fun probe(source: CaptureEffectSource, probing: MutableMap<String, Boolean>): Boolean {
         val available = try {
             source.isAvailable()
         } catch (error: Exception) {
             logger.failed(source.name, AVAILABILITY, error)
-            return null
+            false
         }
-        if (!available) return null
+        probing[source.name] = available
+        return available
+    }
+
+    private fun openOne(source: CaptureEffectSource, sessionId: Int): CaptureEffectHandle? {
         val created = try {
             source.create(sessionId)
         } catch (error: Exception) {

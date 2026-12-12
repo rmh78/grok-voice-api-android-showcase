@@ -13,6 +13,20 @@ internal interface AudioFocusPlatform {
     }
 }
 
+/** Observer for the structured `focus.change` NDJSON lines the coordinator itself owns. */
+internal interface AudioFocusDiagnostics {
+    fun focusRequested(granted: Boolean)
+
+    fun focusAbandoned()
+
+    companion object {
+        val None: AudioFocusDiagnostics = object : AudioFocusDiagnostics {
+            override fun focusRequested(granted: Boolean) = Unit
+            override fun focusAbandoned() = Unit
+        }
+    }
+}
+
 internal enum class AudioFocusHold {
     Released,
     Held,
@@ -55,6 +69,7 @@ internal class AudioFocusCoordinator(
     private val platform: AudioFocusPlatform,
     private val microphoneActive: () -> Boolean = { false },
     private val playbackActive: () -> Boolean = { false },
+    private val diagnostics: AudioFocusDiagnostics = AudioFocusDiagnostics.None,
 ) {
     private val lock = Object()
     private var hold = AudioFocusHold.Released
@@ -74,6 +89,7 @@ internal class AudioFocusCoordinator(
                     generation += 1
                     hold = AudioFocusHold.Released
                     platform.abandon()
+                    diagnostics.focusAbandoned()
                 }
                 AudioFocusCommand.Request -> {
                     generation += 1
@@ -83,6 +99,7 @@ internal class AudioFocusCoordinator(
                     if (generation == requestedGeneration) {
                         hold = if (granted) AudioFocusHold.Held else AudioFocusHold.Released
                     }
+                    diagnostics.focusRequested(granted)
                 }
             }
         }
