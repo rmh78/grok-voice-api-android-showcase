@@ -399,6 +399,16 @@ private fun VoiceInspector(
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         InspectorHeader(live = live)
+        InspectorControls(
+            data = data,
+            onConnectChange = onConnectChange,
+            onSpeakChange = onSpeakChange,
+        )
+        SegmentedAudioMeter(level = data.audioLevel, live = live)
+        inspectorStatusDisplay(live, statusLine)?.let { display ->
+            InspectorStatusRow(display = display)
+        }
+        LastToolLine(lastTool = data.lastTool)
         Column(
             modifier = Modifier
                 .weight(1f)
@@ -406,16 +416,6 @@ private fun VoiceInspector(
                 .verticalScroll(scrollState),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            InspectorControls(
-                data = data,
-                onConnectChange = onConnectChange,
-                onSpeakChange = onSpeakChange,
-            )
-            SegmentedAudioMeter(level = data.audioLevel, live = live)
-            inspectorStatusDisplay(live, statusLine)?.let { display ->
-                InspectorStatusRow(display = display)
-            }
-            LastToolLine(lastTool = data.lastTool)
             TranscriptCard(
                 role = "You",
                 text = data.userTranscript,
