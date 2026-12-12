@@ -147,6 +147,13 @@ ends capture on its own: the app replaces the `AudioRecord` behind `mic.restart`
 `150`/`400`/`1000` ms) and only gives up — `Mic: Error`, mic button back to **Unmute** — once those
 three attempts are exhausted.
 
+A microphone that never starts is reported for what it is: `Microphone permission is missing` only
+when `RECORD_AUDIO` was denied (`SecurityException`), `Microphone could not be initialized` when
+`getMinBufferSize` returns an error code, the format is unsupported, or the record stays
+uninitialised, and `Microphone failed to start` when a built record refuses to enter
+`RECORDSTATE_RECORDING`. Those failures are logged as `mic.open` with `started:false` and the
+`AudioRecord` is released, so a retry starts from a clean state.
+
 ## Debug session logging
 
 Debug builds write a per-session NDJSON log through `DebugVoiceSessionLogger`; release builds get

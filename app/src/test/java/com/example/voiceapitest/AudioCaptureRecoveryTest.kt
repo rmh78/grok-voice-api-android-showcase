@@ -21,7 +21,7 @@ class AudioCaptureRecoveryTest {
     @Test
     fun transientReadErrorRestartsWithExactBackoffAndKeepsStreaming() {
         val rig = rig()
-        assertEquals(AudioStreamManager.SAMPLE_RATE, rig.start())
+        rig.startCapture()
         val first = rig.factory.sources.single()
 
         first.feedError(ScriptedMicSource.ERROR_DEAD_OBJECT)
@@ -41,7 +41,7 @@ class AudioCaptureRecoveryTest {
     @Test
     fun zeroAndInvalidOperationReadsAreTreatedAsFaultsAndTheLadderAdvances() {
         val rig = rig()
-        rig.start()
+        rig.startCapture()
 
         rig.factory.sources.single().feedError(0)
         rig.awaitSource(1).feedError(ScriptedMicSource.ERROR_INVALID_OPERATION)
@@ -59,7 +59,7 @@ class AudioCaptureRecoveryTest {
     @Test
     fun micRestartLinesCarryEveryField() {
         val rig = rig()
-        rig.start()
+        rig.startCapture()
         rig.factory.sources.single().feedError(ScriptedMicSource.ERROR_DEAD_OBJECT)
         rig.awaitRestartOutcome("succeeded")
 
@@ -79,7 +79,7 @@ class AudioCaptureRecoveryTest {
     @Test
     fun aRestartReattachesEffectsAndWatchersForTheNewSession() {
         val rig = rig()
-        rig.start()
+        rig.startCapture()
         rig.factory.sources.single().feedError(ScriptedMicSource.ERROR_DEAD_OBJECT)
         rig.awaitRestartOutcome("succeeded")
 
@@ -102,7 +102,7 @@ class AudioCaptureRecoveryTest {
         val rig = MicRig(factory = factory)
         this.rig = rig
 
-        assertEquals(AudioStreamManager.SAMPLE_RATE, rig.start())
+        rig.startCapture()
         awaitUntil("capture to fail") { rig.captureFailures == 1 }
 
         assertEquals(listOf(150L, 400L, 1_000L), rig.restartDelays())
@@ -127,7 +127,7 @@ class AudioCaptureRecoveryTest {
         val factory = ScriptedMicFactory()
         val rig = MicRig(factory = factory)
         this.rig = rig
-        rig.start()
+        rig.startCapture()
 
         factory.failStarts = true
         factory.sources.single().feedError(ScriptedMicSource.ERROR_DEAD_OBJECT)
@@ -144,7 +144,7 @@ class AudioCaptureRecoveryTest {
     fun aDeniedReplacementSourceExhaustsImmediately() {
         val rig = MicRig()
         this.rig = rig
-        rig.start()
+        rig.startCapture()
         val first = rig.factory.sources.single()
 
         rig.factory.denyAccess = true
@@ -162,7 +162,7 @@ class AudioCaptureRecoveryTest {
         val sleeper = GatedSleeper(gateOpen = false)
         val rig = MicRig(sleeper = sleeper)
         this.rig = rig
-        rig.start()
+        rig.startCapture()
         val first = rig.factory.sources.single()
 
         first.feedError(ScriptedMicSource.ERROR_DEAD_OBJECT)
@@ -181,7 +181,7 @@ class AudioCaptureRecoveryTest {
     @Test
     fun stopCaptureAfterASuccessfulRestartStopsTheReplacementSource() {
         val rig = rig()
-        rig.start()
+        rig.startCapture()
         val first = rig.factory.sources.single()
         first.feedError(ScriptedMicSource.ERROR_DEAD_OBJECT)
         val replacement = rig.awaitSource(1)
@@ -198,7 +198,7 @@ class AudioCaptureRecoveryTest {
     @Test
     fun aHealthyChunkResetsTheRetryBudget() {
         val rig = rig()
-        rig.start()
+        rig.startCapture()
 
         rig.factory.sources.single().feedError(ScriptedMicSource.ERROR_DEAD_OBJECT)
         val recovered = rig.awaitSource(1)
@@ -219,11 +219,56 @@ class AudioCaptureRecoveryTest {
     }
 
     @Test
+    fun startCaptureReportsAPermissionDenialWhenTheFactoryIsDenied() {
+        val factory = ScriptedMicFactory().apply { denyAccess = true }
+        val rig = MicRig(factory = factory)
+        this.rig = rig
+
+        assertEquals(
+            MicStartResult.Failed(MicFailure.PermissionDenied),
+            rig.start(),
+        )
+        assertFalse(rig.manager.isCapturing())
+        assertEquals(0, factory.sources.size)
+        assertNoLeaks(rig)
+    }
+
+    @Test
+    fun startCaptureReportsAnInitialisationFailureWhenNoRecordCanBeBuilt() {
+        val factory = ScriptedMicFactory().apply { openFailure = MicFailure.NotInitialized }
+        val rig = MicRig(factory = factory)
+        this.rig = rig
+
+        assertEquals(MicStartResult.Failed(MicFailure.NotInitialized), rig.start())
+        assertFalse(rig.manager.isCapturing())
+        assertNoLeaks(rig)
+    }
+
+    @Test
+    fun startCaptureReportsARefusedStartAndReleasesTheRecord() {
+        val factory = ScriptedMicFactory().apply { failStarts = true }
+        val rig = MicRig(factory = factory)
+        this.rig = rig
+
+        assertEquals(MicStartResult.Failed(MicFailure.StartFailed), rig.start())
+
+        val source = factory.sources.single()
+        assertEquals("a record that refused to start must be released", 1, source.releaseCount.get())
+        assertEquals("a record that never recorded must not be stopped", 0, source.stopCount.get())
+        assertEquals("startRecording was attempted once", 1, source.startAttempts.get())
+        assertFalse(rig.manager.isCapturing())
+        // mic.open is still logged with started=false so the failure is visible in the NDJSON stream.
+        val failedOpen = rig.log.ofKind("mic.open").single()
+        assertEquals("false", failedOpen.fields["started"].toString())
+        assertNoLeaks(rig)
+    }
+
+    @Test
     fun twentyRapidStopStartCyclesWithFaultsLeakNothing() {
         val rig = rig()
         var delivered = 0
         repeat(20) { cycle ->
-            assertEquals(AudioStreamManager.SAMPLE_RATE, rig.start())
+            rig.startCapture()
             val source = rig.factory.sources.last()
             source.feedSamples(3)
             awaitUntil("PCM in cycle $cycle") { rig.delivered.size > delivered }

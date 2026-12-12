@@ -97,11 +97,11 @@ class AutoTurnTest {
         override val audioLevel: StateFlow<Float> = level
         override var onPlaybackIdle: (() -> Unit)? = null
 
-        override fun startCapture(onAudioData: (String) -> Unit): Int {
+        override fun startCapture(onAudioData: (String) -> Unit): MicStartResult {
             startCaptureCount += 1
-            if (sampleRate == 0) return 0
+            if (sampleRate == 0) return MicStartResult.Failed(MicFailure.PermissionDenied)
             capturing = true
-            return sampleRate
+            return MicStartResult.Started(sampleRate)
         }
 
         override fun stopCapture() {

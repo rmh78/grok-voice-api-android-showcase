@@ -502,10 +502,10 @@ class VoiceSessionLoggerTest {
         override val audioLevel: StateFlow<Float> = level
         override var onPlaybackIdle: (() -> Unit)? = null
 
-        override fun startCapture(onAudioData: (String) -> Unit): Int {
-            if (captureRate == 0) return 0
+        override fun startCapture(onAudioData: (String) -> Unit): MicStartResult {
+            if (captureRate == 0) return MicStartResult.Failed(MicFailure.PermissionDenied)
             onAudioData("A".repeat(80))
-            return captureRate
+            return MicStartResult.Started(captureRate)
         }
 
         override fun stopCapture() = Unit

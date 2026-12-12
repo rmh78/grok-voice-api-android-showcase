@@ -10,6 +10,7 @@ import com.example.voiceapitest.protocol.ServerEvent
 import com.example.voiceapitest.protocol.ToolCallBatch
 import com.example.voiceapitest.protocol.ToolResult
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -31,6 +32,8 @@ class VoiceApiClient internal constructor(
     audio: AudioEngine? = null,
     private val voiceLog: VoiceSessionLogger = NoOpVoiceSessionLogger,
     silenceWatcher: (Int) -> RecordingSilenceWatcher = { RecordingSilenceWatcher.None },
+    connectDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val credentialDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val audioManager = audio ?: AudioStreamManager(
         voiceLog = voiceLog,
@@ -127,7 +130,7 @@ class VoiceApiClient internal constructor(
 
     val audioLevel = audioManager.audioLevel
 
-    private val connectScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val connectScope = CoroutineScope(SupervisorJob() + connectDispatcher)
 
     private val credentialConnect = CredentialConnect(
         scope = connectScope,
@@ -522,7 +525,7 @@ class VoiceApiClient internal constructor(
     }
 
     private fun openMicrophone() {
-        val sampleRate = audioManager.startCapture { base64Audio ->
+        val result = audioManager.startCapture { base64Audio ->
             webSocket?.let { socket ->
                 sendClient(socket, ClientEvent.InputAudioBufferAppend(base64Audio))
             }
@@ -532,8 +535,8 @@ class VoiceApiClient internal constructor(
             _isSpeakActive.value = false
             return
         }
-        if (sampleRate == 0) {
-            publishError("Microphone permission is missing")
+        if (result is MicStartResult.Failed) {
+            publishError(micFailureMessage(result.reason))
             micHealth.markError()
             _isSpeakActive.value = false
             return
@@ -562,7 +565,7 @@ class VoiceApiClient internal constructor(
     private suspend fun resolveCredential(): RealtimeCredentials.Resolution {
         val started = System.currentTimeMillis()
         try {
-            val resolution = resolveVoiceCredential(debugApiKey, bearerTokenProvider)
+            val resolution = resolveVoiceCredential(debugApiKey, bearerTokenProvider, credentialDispatcher)
             logCredential(resolution, System.currentTimeMillis() - started)
             return resolution
         } catch (error: CancellationException) {

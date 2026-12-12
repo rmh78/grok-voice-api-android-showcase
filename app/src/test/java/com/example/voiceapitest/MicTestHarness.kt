@@ -56,6 +56,7 @@ internal class ScriptedMicSource(
     private val queued = LinkedBlockingQueue<Int>()
 
     val startCount = AtomicInteger()
+    val startAttempts = AtomicInteger()
     val stopCount = AtomicInteger()
     val releaseCount = AtomicInteger()
 
@@ -91,6 +92,7 @@ internal class ScriptedMicSource(
         )
 
     override fun startRecording() {
+        startAttempts.incrementAndGet()
         if (failStart) throw IllegalStateException("scripted start failure")
         startCount.incrementAndGet()
     }
@@ -129,12 +131,20 @@ internal class ScriptedMicSource(
  * Creates a new [ScriptedMicSource] per call and remembers every one, so a test can prove that a
  * stopped capture never opens a replacement and that every created source was released.
  */
-internal class ScriptedMicFactory : () -> MicSource? {
+internal class ScriptedMicFactory : () -> MicOpenResult {
     val sources = CopyOnWriteArrayList<ScriptedMicSource>()
     val calls = AtomicInteger()
 
+    /** When set, every call fails with this reason instead of producing a source. */
     @Volatile
-    var denyAccess = false
+    var openFailure: MicFailure? = null
+
+    /** Convenience for the most common failure path: a revoked `RECORD_AUDIO` grant. */
+    var denyAccess: Boolean
+        get() = openFailure == MicFailure.PermissionDenied
+        set(value) {
+            openFailure = if (value) MicFailure.PermissionDenied else null
+        }
 
     /** Fed to every newly created source, so a test can script an always-failing microphone. */
     @Volatile
@@ -144,9 +154,9 @@ internal class ScriptedMicFactory : () -> MicSource? {
     @Volatile
     var failStarts = false
 
-    override fun invoke(): MicSource? {
+    override fun invoke(): MicOpenResult {
         calls.incrementAndGet()
-        if (denyAccess) return null
+        openFailure?.let { return MicOpenResult.Failed(it) }
         val source = ScriptedMicSource(
             label = "mic-${sources.size}",
             audioSessionId = SESSION_BASE + sources.size,
@@ -154,7 +164,7 @@ internal class ScriptedMicFactory : () -> MicSource? {
         source.failStart = failStarts
         sources.add(source)
         onOpen?.invoke(source)
-        return source
+        return MicOpenResult.Opened(source)
     }
 
     companion object {
@@ -298,7 +308,14 @@ internal class MicRig(
     val captureFailures: Int
         get() = log.ofKind("mic.close").count { log.string(it, "reason") == "read_error" }
 
-    fun start(): Int = manager.startCapture { delivered.add(it) }
+    fun start(): MicStartResult = manager.startCapture { delivered.add(it) }
+
+    /** Starts capture and asserts it really began, so each test can stay focused on the fault path. */
+    fun startCapture() {
+        check(start() == MicStartResult.Started(AudioStreamManager.SAMPLE_RATE)) {
+            "capture did not start: ${manager.micConditions.value}"
+        }
+    }
 
     fun awaitSource(index: Int): ScriptedMicSource {
         awaitUntil("source $index to be created") { factory.sources.size > index }

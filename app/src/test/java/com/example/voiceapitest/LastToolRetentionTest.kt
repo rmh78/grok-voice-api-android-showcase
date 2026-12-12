@@ -3,29 +3,13 @@ package com.example.voiceapitest
 import com.example.voiceapitest.protocol.ServerEvent
 import com.example.voiceapitest.protocol.ToolResult
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.test.resetMain
-import kotlinx.coroutines.test.setMain
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
-import org.junit.Before
 import org.junit.Test
 
-@OptIn(ExperimentalCoroutinesApi::class)
 class LastToolRetentionTest {
-    @Before
-    fun setUp() {
-        Dispatchers.setMain(Dispatchers.Unconfined)
-    }
-
-    @After
-    fun tearDown() {
-        Dispatchers.resetMain()
-    }
-
     @Test
     fun toolNameStaysAfterTheResultAndTheNextSpeechTurn() {
         val client = client()
@@ -94,6 +78,10 @@ class LastToolRetentionTest {
         handleToolCall = { _, _, _ -> },
         debugApiKey = "",
         audio = IdleAudio(),
+        // Unconfined dispatchers keep the credential handshake synchronous, so this test never has to
+        // swap the global Dispatchers.Main (which races with a coroutine resuming on a real thread).
+        connectDispatcher = Dispatchers.Unconfined,
+        credentialDispatcher = Dispatchers.Unconfined,
     )
 
     private class IdleAudio : AudioEngine {
@@ -101,7 +89,8 @@ class LastToolRetentionTest {
         override val audioLevel: StateFlow<Float> = level
         override var onPlaybackIdle: (() -> Unit)? = null
 
-        override fun startCapture(onAudioData: (String) -> Unit): Int = AudioStreamManager.SAMPLE_RATE
+        override fun startCapture(onAudioData: (String) -> Unit): MicStartResult =
+            MicStartResult.Started(AudioStreamManager.SAMPLE_RATE)
 
         override fun stopCapture() = Unit
 

@@ -4,12 +4,10 @@ import com.example.voiceapitest.protocol.ClientEvent
 import com.example.voiceapitest.protocol.RealtimeProtocol
 import com.example.voiceapitest.protocol.ServerEvent
 import com.example.voiceapitest.protocol.ToolResult
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.test.resetMain
-import kotlinx.coroutines.test.setMain
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -21,7 +19,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-@OptIn(ExperimentalCoroutinesApi::class)
 class GreetingTest {
     private val json = Json
 
@@ -136,9 +133,10 @@ class GreetingTest {
 
     @Test
     fun connectArmsAnotherGreetingOnTheSameSocket() {
-        Dispatchers.setMain(Dispatchers.Unconfined)
         val socket = ScriptedSocket()
-        val client = client(FakeAudio())
+        // Unconfined dispatchers keep the credential handshake synchronous, so this test never has to
+        // swap the global Dispatchers.Main (which races with a coroutine resuming on a real thread).
+        val client = client(FakeAudio(), connectDispatcher = Dispatchers.Unconfined)
         try {
             client.bindSocket(socket)
             client.onServerEvent(ServerEvent.SessionUpdated, socket = socket)
@@ -149,7 +147,6 @@ class GreetingTest {
             assertGreeting(socket.sent[1])
         } finally {
             client.disconnect()
-            Dispatchers.resetMain()
         }
     }
 
@@ -215,11 +212,14 @@ class GreetingTest {
     private fun client(
         audio: AudioEngine,
         voiceLog: VoiceSessionLogger = NoOpVoiceSessionLogger,
+        connectDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     ): VoiceApiClient = VoiceApiClient(
         handleToolCall = { _, _, _ -> },
         debugApiKey = "",
         audio = audio,
         voiceLog = voiceLog,
+        connectDispatcher = connectDispatcher,
+        credentialDispatcher = Dispatchers.Unconfined,
     )
 
     private class RecordingLog : VoiceSessionLogger {
@@ -285,11 +285,11 @@ class GreetingTest {
         override val audioLevel: StateFlow<Float> = level
         override var onPlaybackIdle: (() -> Unit)? = null
 
-        override fun startCapture(onAudioData: (String) -> Unit): Int {
+        override fun startCapture(onAudioData: (String) -> Unit): MicStartResult {
             calls += "startCapture"
             sentAtCaptureStart = sentCount()
             capturing = true
-            return AudioStreamManager.SAMPLE_RATE
+            return MicStartResult.Started(AudioStreamManager.SAMPLE_RATE)
         }
 
         override fun stopCapture() {

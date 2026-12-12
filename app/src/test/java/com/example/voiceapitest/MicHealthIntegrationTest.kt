@@ -190,10 +190,11 @@ class MicHealthIntegrationTest {
             conditionListener?.invoke(next)
         }
 
-        override fun startCapture(onAudioData: (String) -> Unit): Int {
+        override fun startCapture(onAudioData: (String) -> Unit): MicStartResult {
             // An engine can report an OS-silenced condition as soon as capture is granted.
             startConditions?.let(::push)
-            return captureRate
+            if (captureRate == 0) return MicStartResult.Failed(MicFailure.PermissionDenied)
+            return MicStartResult.Started(captureRate)
         }
 
         override fun stopCapture() {
