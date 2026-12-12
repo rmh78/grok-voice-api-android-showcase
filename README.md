@@ -75,9 +75,17 @@ https://github.com/user-attachments/assets/0b63de3d-aa86-498b-8cd5-dd6bca516b18
 
 ## App Screenshots
 
+Both portraits show the compact vertical split: the app stage on top, the Voice Inspector below.
+
 | Analyze Screen Command                   | Navigation Command                       |
 |------------------------------------------|------------------------------------------|
-| <img src="screenshot1.png" width="400"/> | <img src="screenshot2.png" width="400"/> |
+| <img src="screenshot1.png" width="300"/> | <img src="screenshot2.png" width="300"/> |
+
+**Adaptive tablet / wide-screen split.** At 600 dp and wider the same screen lays the stage and the
+Voice Inspector out side by side, so the stage keeps its full height and the inspector stays readable
+without scrolling the stage.
+
+<img src="screenshot3.png" width="640" alt="Adaptive tablet split: Home stage beside the Voice Inspector"/>
 
 ## Platform
 
