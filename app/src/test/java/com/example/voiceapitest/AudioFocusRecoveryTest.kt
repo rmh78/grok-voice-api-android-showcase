@@ -89,6 +89,41 @@ class AudioFocusRecoveryTest {
     }
 
     @Test
+    fun startSpeakDuringASuspensionReopensCaptureAndDoesNotStrandTheAutoResume() {
+        val session = open()
+        session.rig.factory.sources.single().feedSamples(4)
+        session.socket.awaitAppend(after = 0)
+
+        session.client.onPlatformFocusChange(PlatformFocusChange.LossTransient)
+        assertEquals(MicHealthState.Suspended, session.client.micHealthState.value)
+        assertFalse(session.rig.manager.isCapturing())
+        // The suspension keeps `isSpeakActive` true, so an Unmute tap has to reopen capture itself
+        // instead of returning early and leaving the session without a live microphone.
+        assertTrue(session.client.isSpeakActive.value)
+        val beforeResume = session.socket.appendCount()
+
+        session.client.startSpeak()
+
+        assertTrue("an explicit start must reopen capture", session.rig.manager.isCapturing())
+        val resumed = session.rig.awaitSource(1)
+        resumed.feedSamples(4)
+        session.socket.awaitAppend(after = beforeResume)
+        awaitUntil("the chip to return to Active") {
+            session.client.micHealthState.value == MicHealthState.Active
+        }
+        assertEquals(2, session.rig.factory.calls.get())
+
+        // The explicit start superseded the pending resume, so the later gain must not open a third capture.
+        session.client.onPlatformFocusChange(PlatformFocusChange.Gain)
+        assertEquals("an explicit start clears the pending auto-resume", 2, session.rig.factory.calls.get())
+        assertTrue(session.rig.manager.isCapturing())
+        assertEquals(MicHealthState.Active, session.client.micHealthState.value)
+
+        session.client.disconnect()
+        session.rig.assertNoLeaks()
+    }
+
+    @Test
     fun disconnectingDuringASuspensionMeansGainNeverReopensTheMicrophone() {
         val session = open()
         session.rig.factory.sources.single().feedSamples(4)

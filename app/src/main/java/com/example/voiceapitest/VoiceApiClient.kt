@@ -570,9 +570,14 @@ class VoiceApiClient internal constructor(
     fun startSpeak() {
         micIntent = MicIntent.Listen
         focusState = FocusState.None
+        // The user just asked for the microphone, so any pending focus resume is superseded by this
+        // explicit start; a later AUDIOFOCUS_GAIN must not open a second capture.
+        resumeAfterFocus = false
         micHealth.setSuspended(false)
         micHealth.setMuted(false)
-        if (_isSpeakActive.value) return
+        // `isSpeakActive` alone is not enough: a focus suspension leaves it true while capture is
+        // stopped, so returning here would strand the session and lose the auto-resume.
+        if (_isSpeakActive.value && audioManager.isCapturing()) return
         openMicrophone()
     }
 
