@@ -390,6 +390,7 @@ private fun VoiceInspector(
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         InspectorHeader(live = live, micHealth = data.micHealth)
+        MicHealthHint(state = data.micHealth)
         InspectorControls(
             data = data,
             onConnectChange = onConnectChange,
@@ -458,6 +459,7 @@ private fun MicStatusChip(state: MicHealthState) {
         MicHealthState.Muted -> scheme.onSurfaceVariant
         MicHealthState.Silent -> scheme.tertiary
         MicHealthState.Silenced -> scheme.secondary
+        MicHealthState.Suspended -> scheme.secondary
         MicHealthState.FocusLost -> scheme.error
         MicHealthState.Error -> scheme.error
         MicHealthState.Idle -> scheme.onSurfaceVariant
@@ -491,6 +493,28 @@ private fun MicStatusChip(state: MicHealthState) {
             )
         }
     }
+}
+
+/**
+ * The one line that turns a confusing chip into something actionable: digital zeros name the
+ * host/emulator mic, a suspension says it resumes by itself, and a dead capture says how to retry.
+ */
+@Composable
+private fun MicHealthHint(state: MicHealthState) {
+    val hint = micStatusHint(state) ?: return
+    val accent = when (state) {
+        MicHealthState.FocusLost, MicHealthState.Error -> MaterialTheme.colorScheme.error
+        MicHealthState.Silent -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Text(
+        text = hint,
+        modifier = Modifier.fillMaxWidth(),
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+        style = MaterialTheme.typography.labelSmall,
+        color = accent,
+    )
 }
 
 @Composable

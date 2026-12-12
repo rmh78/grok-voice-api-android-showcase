@@ -56,6 +56,36 @@ class MicHealthIntegrationTest {
     }
 
     @Test
+    fun transientFocusLossSaysSuspendedUntilFocusReturns() {
+        val session = Session()
+        session.open()
+        session.client.startSpeak()
+        assertEquals(MicHealthState.Active, session.client.micHealthState.value)
+
+        session.client.onPlatformFocusChange(PlatformFocusChange.LossTransient)
+        assertEquals(MicHealthState.Suspended, session.client.micHealthState.value)
+
+        session.client.onPlatformFocusChange(PlatformFocusChange.Gain)
+        assertEquals(MicHealthState.Active, session.client.micHealthState.value)
+    }
+
+    @Test
+    fun aMutedMicrophoneStaysMutedThroughATransientFocusLoss() {
+        val session = Session()
+        session.open()
+        session.client.startSpeak()
+        session.client.stopSpeak()
+        assertEquals(MicHealthState.Muted, session.client.micHealthState.value)
+
+        // Nothing was paused, so the chip must not claim a suspension the user did not cause.
+        session.client.onPlatformFocusChange(PlatformFocusChange.LossTransient)
+        assertEquals(MicHealthState.Muted, session.client.micHealthState.value)
+
+        session.client.onPlatformFocusChange(PlatformFocusChange.Gain)
+        assertEquals(MicHealthState.Muted, session.client.micHealthState.value)
+    }
+
+    @Test
     fun focusLossOutranksTheMutedChipUntilFocusReturns() {
         val session = Session()
         session.open()
@@ -63,7 +93,7 @@ class MicHealthIntegrationTest {
         session.client.stopSpeak()
         assertEquals(MicHealthState.Muted, session.client.micHealthState.value)
 
-        session.client.onPlatformFocusChange(PlatformFocusChange.LossTransient)
+        session.client.onPlatformFocusChange(PlatformFocusChange.Loss)
         assertEquals(MicHealthState.FocusLost, session.client.micHealthState.value)
 
         session.client.onPlatformFocusChange(PlatformFocusChange.Gain)

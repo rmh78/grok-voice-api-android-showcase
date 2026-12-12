@@ -17,6 +17,9 @@ enum class MicHealthState(val label: String) {
     Muted("Muted"),
     Silent("Silent"),
     Silenced("Silenced"),
+
+    /** Transient focus loss: capture is paused and reopens by itself on `AUDIOFOCUS_GAIN`. */
+    Suspended("Suspended"),
     FocusLost("Focus lost"),
     Error("Error"),
 }
@@ -24,14 +27,33 @@ enum class MicHealthState(val label: String) {
 internal fun micStatusLabel(state: MicHealthState): String = "Mic: ${state.label}"
 
 /**
+ * One short, actionable line under the mic chip. Only states where the user can do something (or
+ * where the app is doing something for them) get a hint; a healthy or idle chip stays quiet.
+ */
+internal fun micStatusHint(state: MicHealthState): String? = when (state) {
+    MicHealthState.Silent -> "All-zero PCM - check the host/emulator mic"
+    MicHealthState.Silenced -> "The system muted this capture session"
+    MicHealthState.Suspended -> "Paused for audio focus - resumes automatically"
+    MicHealthState.FocusLost -> "Another app holds audio focus"
+    MicHealthState.Error -> "Capture stopped - tap Unmute to retry"
+    MicHealthState.Idle,
+    MicHealthState.Active,
+    MicHealthState.Muted,
+    -> null
+}
+
+/**
  * Signal order matters: a dead microphone or a lost focus is more actionable than the mute switch,
- * and a muted microphone never reports [MicHealthState.Silent].
+ * and a muted microphone never reports [MicHealthState.Silent]. A transient focus suspension only
+ * outranks the mute switch when the user actually wants to talk, so muting during a call keeps
+ * showing [MicHealthState.Muted] instead of a suspension the user did not ask for.
  */
 internal fun micHealthState(
     connected: Boolean,
     captureActive: Boolean,
     muted: Boolean,
     focusLost: Boolean,
+    suspended: Boolean,
     silenced: Boolean,
     silent: Boolean,
     error: Boolean,
@@ -39,7 +61,9 @@ internal fun micHealthState(
     !connected -> MicHealthState.Idle
     error -> MicHealthState.Error
     focusLost -> MicHealthState.FocusLost
-    muted || !captureActive -> MicHealthState.Muted
+    muted -> MicHealthState.Muted
+    suspended -> MicHealthState.Suspended
+    !captureActive -> MicHealthState.Muted
     silenced -> MicHealthState.Silenced
     silent -> MicHealthState.Silent
     else -> MicHealthState.Active
@@ -66,6 +90,7 @@ internal class MicHealthMonitor {
     private var connected = false
     private var muted = false
     private var focusLost = false
+    private var suspended = false
     private var conditions = MicCaptureConditions.Idle
     private var errorLatched = false
 
@@ -77,6 +102,13 @@ internal class MicHealthMonitor {
     fun setMuted(value: Boolean) = update { muted = value }
 
     fun setFocusLost(value: Boolean) = update { focusLost = value }
+
+    /**
+     * A transient focus loss pauses capture without the user asking for it. It is reported
+     * separately from [setFocusLost] so the chip can say "resumes automatically" instead of "another
+     * app holds audio focus".
+     */
+    fun setSuspended(value: Boolean) = update { suspended = value }
 
     /**
      * A capture error outlives the capture it killed, so the chip keeps showing [MicHealthState.Error]
@@ -97,6 +129,7 @@ internal class MicHealthMonitor {
         connected = false
         muted = false
         focusLost = false
+        suspended = false
         conditions = MicCaptureConditions.Idle
         errorLatched = false
     }
@@ -109,6 +142,7 @@ internal class MicHealthMonitor {
                 captureActive = conditions.active,
                 muted = muted,
                 focusLost = focusLost,
+                suspended = suspended,
                 silenced = conditions.silenced,
                 silent = conditions.silent,
                 error = errorLatched || conditions.error,
@@ -149,7 +183,8 @@ internal data class MicCaptureTotals(
  *
  * A zero-RMS run only counts as [MicWatchEvent.Silent] once it has lasted at least [silentMs];
  * a read gap only counts as [MicWatchEvent.Stall] once it exceeds [stallMs], and repeats are limited
- * to one per [stallRepeatMs] so a dead stream cannot flood the log.
+ * to one per [stallRepeatMs] so a dead stream cannot flood the log. Both thresholds are injectable so
+ * a JVM test can drive them without waiting for real time to pass.
  */
 internal class MicCaptureWatch(
     private val stallMs: Long = STALL_MS,
@@ -226,6 +261,9 @@ internal class MicCaptureWatch(
         if (active) readErrors += 1
         MicWatchEvent.ReadError(code = code, consecutive = readErrors)
     }
+
+    /** True while the current stream has a reported stall that no chunk has cleared yet. */
+    fun isStalled(): Boolean = synchronized(lock) { active && stalled }
 
     fun stop(atMs: Long): MicCaptureTotals = synchronized(lock) {
         active = false
@@ -439,16 +477,25 @@ internal class MicDiagnostics(
 
     /**
      * One line per restart attempt and per restart outcome. [code] is the `read` return value that
-     * triggered it; `delay_ms` is the backoff that precedes the attempt.
+     * triggered it; `delay_ms` is the backoff that precedes the attempt. [reason] is `read_error` for a
+     * source that returned a code and `stall` when the watchdog had to unblock a read that never
+     * returned.
      */
-    fun restart(attempt: Int, maxAttempts: Int, delayMs: Long, code: Int, outcome: String) {
+    fun restart(
+        attempt: Int,
+        maxAttempts: Int,
+        delayMs: Long,
+        code: Int,
+        reason: String,
+        outcome: String,
+    ) {
         emit(
             "mic.restart",
             buildMap {
                 put("attempt", attempt)
                 put("max_attempts", maxAttempts)
                 put("delay_ms", delayMs)
-                put("reason", "read_error")
+                put("reason", reason)
                 put("code", code)
                 put("name", readErrorName(code))
                 put("outcome", outcome)
@@ -456,11 +503,29 @@ internal class MicDiagnostics(
         )
     }
 
-    fun tick(atMs: Long): MicWatchEvent.Stall? {
+    /**
+     * One watchdog tick. The `mic.stall` line is emitted once per stall episode; [recover] runs while
+     * the stall is still current and reports whether it actively unblocked the source, which is
+     * recorded as `recovery: stop_source` so the log shows the difference between a passive warning
+     * and a real restart.
+     */
+    fun tick(atMs: Long, recover: (MicWatchEvent.Stall) -> Boolean = { false }): MicWatchEvent.Stall? {
         val event = watch.onTick(atMs) ?: return null
-        emitWatchEvent(event)
+        val recovered = recover(event)
+        if (recovered) {
+            emit("mic.stall", stallFields(event) + ("recovery" to "stop_source"))
+        } else {
+            emitWatchEvent(event)
+        }
         return event
     }
+
+    /**
+     * True while the reported stall is still unbroken. The watchdog checks this right before it
+     * stops the source, so a chunk that arrived while the stall line was being written keeps a
+     * healthy `AudioRecord` alive.
+     */
+    fun isStalled(): Boolean = watch.isStalled()
 
     fun readError(code: Int): MicWatchEvent.ReadError {
         val event = watch.onReadError(code)
@@ -510,7 +575,7 @@ internal class MicDiagnostics(
             mapOf(
                 "event" to "callback",
                 "change" to platformFocusChangeName(change),
-                "effect" to if (focusLossEffect(change) == FocusLossEffect.StopAudio) "stop_audio" else "none",
+                "effect" to focusLossEffectName(focusLossEffect(change)),
             ),
         )
     }
@@ -521,10 +586,7 @@ internal class MicDiagnostics(
 
     private fun emitWatchEvent(event: MicWatchEvent) {
         when (event) {
-            is MicWatchEvent.Stall -> emit(
-                "mic.stall",
-                mapOf("gap_ms" to event.gapMs, "chunks" to event.chunks),
-            )
+            is MicWatchEvent.Stall -> emit("mic.stall", stallFields(event))
             is MicWatchEvent.Silent -> emit(
                 "mic.silent",
                 mapOf("silent" to true, "silent_ms" to event.silentMs, "chunks" to event.chunks),
@@ -536,4 +598,7 @@ internal class MicDiagnostics(
             is MicWatchEvent.ReadError -> Unit
         }
     }
+
+    private fun stallFields(event: MicWatchEvent.Stall): Map<String, Any?> =
+        mapOf("gap_ms" to event.gapMs, "chunks" to event.chunks)
 }

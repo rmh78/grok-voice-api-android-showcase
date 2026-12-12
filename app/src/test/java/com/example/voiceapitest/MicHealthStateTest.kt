@@ -1,6 +1,8 @@
 package com.example.voiceapitest
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MicHealthStateTest {
@@ -19,11 +21,23 @@ class MicHealthStateTest {
                 "Mic: Muted",
                 "Mic: Silent",
                 "Mic: Silenced",
+                "Mic: Suspended",
                 "Mic: Focus lost",
                 "Mic: Error",
             ),
             MicHealthState.entries.map(::micStatusLabel),
         )
+    }
+
+    @Test
+    fun onlyActionableStatesCarryAHint() {
+        assertEquals("All-zero PCM - check the host/emulator mic", micStatusHint(MicHealthState.Silent))
+        assertTrue(micStatusHint(MicHealthState.Suspended)!!.contains("resumes"))
+        assertTrue(micStatusHint(MicHealthState.FocusLost)!!.contains("Another app"))
+        assertTrue(micStatusHint(MicHealthState.Error)!!.contains("Unmute"))
+        assertNull(micStatusHint(MicHealthState.Active))
+        assertNull(micStatusHint(MicHealthState.Muted))
+        assertNull(micStatusHint(MicHealthState.Idle))
     }
 
     @Test
@@ -76,6 +90,24 @@ class MicHealthStateTest {
         assertEquals(MicHealthState.Silenced, monitor.state.value)
         monitor.setConditions(MicCaptureConditions(active = true, silent = true))
         assertEquals(MicHealthState.Silent, monitor.state.value)
+    }
+
+    @Test
+    fun aSuspendedCaptureSaysItResumesWhileAnExplicitMuteStaysMuted() {
+        val monitor = monitor()
+        monitor.setConnected(true)
+        monitor.setConditions(MicCaptureConditions(active = false))
+        monitor.setSuspended(true)
+        assertEquals(MicHealthState.Suspended, monitor.state.value)
+
+        // Muting during a suspension is a user decision, so the mute switch wins.
+        monitor.setMuted(true)
+        assertEquals(MicHealthState.Muted, monitor.state.value)
+        monitor.setMuted(false)
+
+        monitor.setSuspended(false)
+        monitor.setConditions(MicCaptureConditions(active = true))
+        assertEquals(MicHealthState.Active, monitor.state.value)
     }
 
     @Test

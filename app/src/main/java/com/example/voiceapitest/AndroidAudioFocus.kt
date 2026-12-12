@@ -21,6 +21,8 @@ internal class AndroidAudioFocus(
         } catch (error: RuntimeException) {
             Log.e(LOG_TAG, "audio focus observer failed type=${error.javaClass.simpleName}")
         }
+        // Only a permanent loss retires the request; a transient loss is handled by the observer,
+        // which keeps the request so the system can hand it back with AUDIOFOCUS_GAIN.
         if (focusLossEffect(platformChange) != FocusLossEffect.StopAudio) return@OnAudioFocusChangeListener
         try {
             onLoss()

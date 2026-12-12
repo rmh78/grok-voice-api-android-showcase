@@ -40,6 +40,10 @@ internal enum class AudioFocusSignal {
     PlaybackStarted,
     PlaybackEnded,
     SessionEnded,
+
+    /** A transient loss paused our audio; the request stays held so the system can grant it back. */
+    FocusSuspended,
+
     FocusLost,
 }
 
@@ -51,21 +55,38 @@ internal enum class PlatformFocusChange {
     Other,
 }
 
+/**
+ * What a focus callback asks of the audio pipeline. [Suspend] keeps the focus request alive (the
+ * system grants it back with `AUDIOFOCUS_GAIN`), while [StopAudio] means the request is gone for
+ * good. `AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK` arrives as [None] because this app does not duck: it
+ * keeps capture and playback untouched instead of reducing a volume it never owned.
+ */
 internal enum class FocusLossEffect {
     StopAudio,
+    Suspend,
     None,
 }
 
 internal fun focusLossEffect(change: PlatformFocusChange): FocusLossEffect = when (change) {
-    PlatformFocusChange.Loss,
-    PlatformFocusChange.LossTransient,
-    -> FocusLossEffect.StopAudio
+    PlatformFocusChange.Loss -> FocusLossEffect.StopAudio
+    PlatformFocusChange.LossTransient -> FocusLossEffect.Suspend
     PlatformFocusChange.Gain,
     PlatformFocusChange.Duck,
     PlatformFocusChange.Other,
     -> FocusLossEffect.None
 }
 
+internal fun focusLossEffectName(effect: FocusLossEffect): String = when (effect) {
+    FocusLossEffect.StopAudio -> "stop_audio"
+    FocusLossEffect.Suspend -> "suspend"
+    FocusLossEffect.None -> "none"
+}
+
+/**
+ * Owns the single audio-focus request. A transient loss deliberately keeps the request held: a
+ * request abandoned during `AUDIOFOCUS_LOSS_TRANSIENT` never receives the `AUDIOFOCUS_GAIN` that is
+ * supposed to bring the microphone back, which is exactly how a notification leaves the mic dead.
+ */
 internal class AudioFocusCoordinator(
     private val platform: AudioFocusPlatform,
     private val microphoneActive: () -> Boolean = { false },
@@ -74,6 +95,7 @@ internal class AudioFocusCoordinator(
 ) {
     private val lock = Object()
     private var hold = AudioFocusHold.Released
+    private var suspended = false
     private var generation = 0
 
     fun onSignal(signal: AudioFocusSignal) {
@@ -83,9 +105,10 @@ internal class AudioFocusCoordinator(
                 AudioFocusSignal.CaptureEnded -> playbackActive()
                 else -> false
             }
-            val (next, command) = decideAudioFocus(hold, signal, otherAudioActive)
-            when (command) {
-                AudioFocusCommand.Keep -> hold = next
+            val decision = decideAudioFocus(hold, suspended, signal, otherAudioActive)
+            suspended = decision.suspended
+            when (decision.command) {
+                AudioFocusCommand.Keep -> hold = decision.hold
                 AudioFocusCommand.Abandon -> {
                     generation += 1
                     hold = AudioFocusHold.Released
@@ -113,32 +136,59 @@ private enum class AudioFocusCommand {
     Keep,
 }
 
+private class FocusDecision(
+    val hold: AudioFocusHold,
+    val suspended: Boolean,
+    val command: AudioFocusCommand,
+)
+
 private fun decideAudioFocus(
     hold: AudioFocusHold,
+    suspended: Boolean,
     signal: AudioFocusSignal,
     otherAudioActive: Boolean,
-): Pair<AudioFocusHold, AudioFocusCommand> = when (signal) {
+): FocusDecision = when (signal) {
     AudioFocusSignal.SessionStarted,
     AudioFocusSignal.CaptureStarted,
     AudioFocusSignal.PlaybackStarted,
-    -> if (hold == AudioFocusHold.Held) {
-        AudioFocusHold.Held to AudioFocusCommand.Keep
-    } else {
-        AudioFocusHold.Held to AudioFocusCommand.Request
-    }
+    -> FocusDecision(
+        hold = AudioFocusHold.Held,
+        suspended = false,
+        command = if (hold == AudioFocusHold.Held) {
+            AudioFocusCommand.Keep
+        } else {
+            AudioFocusCommand.Request
+        },
+    )
+    // Pausing for a notification or a call is not a reason to give the request back: only the
+    // still-held request receives the AUDIOFOCUS_GAIN that reopens the microphone.
+    AudioFocusSignal.FocusSuspended -> FocusDecision(
+        hold = hold,
+        suspended = true,
+        command = AudioFocusCommand.Keep,
+    )
     AudioFocusSignal.SessionEnded,
     AudioFocusSignal.FocusLost,
     -> if (hold == AudioFocusHold.Held) {
-        AudioFocusHold.Released to AudioFocusCommand.Abandon
+        FocusDecision(AudioFocusHold.Released, suspended = false, AudioFocusCommand.Abandon)
     } else {
-        AudioFocusHold.Released to AudioFocusCommand.Keep
+        FocusDecision(AudioFocusHold.Released, suspended = false, AudioFocusCommand.Keep)
     }
-    AudioFocusSignal.PlaybackEnded,
+    // Playback draining on its own during a suspension is expected: this app stops its own reply when
+    // focus goes away, and that must not release the request whose AUDIOFOCUS_GAIN brings capture back.
+    AudioFocusSignal.PlaybackEnded -> when {
+        suspended -> FocusDecision(hold, suspended = true, AudioFocusCommand.Keep)
+        otherAudioActive || hold == AudioFocusHold.Released ->
+            FocusDecision(hold, suspended = false, AudioFocusCommand.Keep)
+        else -> FocusDecision(AudioFocusHold.Released, suspended = false, AudioFocusCommand.Abandon)
+    }
+    // An explicit capture end (the user muting) or a dead capture means nothing is coming back, so the
+    // request is released even in the middle of a suspension.
     AudioFocusSignal.CaptureEnded,
     AudioFocusSignal.CaptureStopped,
     -> if (otherAudioActive || hold == AudioFocusHold.Released) {
-        hold to AudioFocusCommand.Keep
+        FocusDecision(hold, suspended = false, AudioFocusCommand.Keep)
     } else {
-        AudioFocusHold.Released to AudioFocusCommand.Abandon
+        FocusDecision(AudioFocusHold.Released, suspended = false, AudioFocusCommand.Abandon)
     }
 }
