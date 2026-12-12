@@ -123,7 +123,7 @@ fun SettingsScreen() {
         )
         ShowcaseTile(
             tile = DemoShowcase.settingsTile,
-            height = 116.dp,
+            height = 92.dp,
         )
         ShowcasePanel {
             ShowcaseSectionLabel(text = "Session demo metadata")

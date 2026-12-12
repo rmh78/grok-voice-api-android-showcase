@@ -62,6 +62,48 @@ class DemoShowcaseScreensTest {
     }
 
     @Test
+    fun showcaseTileCaptionsClearTheInnerTrim() {
+        setStageContent { HomeScreen() }
+
+        DemoShowcase.homeTiles.forEach { tile ->
+            assertCaptionClearsTheTrim(tile.contentDescription, tile.caption)
+        }
+    }
+
+    @Test
+    fun settingsTileCaptionClearsTheInnerTrim() {
+        setStageContent { SettingsScreen() }
+
+        assertCaptionClearsTheTrim(
+            tile = DemoShowcase.settingsTile.contentDescription,
+            caption = DemoShowcase.settingsTile.caption,
+        )
+    }
+
+    @Test
+    fun settingsMetadataStaysInsideTheStage() {
+        setStageContent { SettingsScreen() }
+
+        DemoShowcase.settingsFacts.forEach { fact ->
+            composeRule.onNodeWithText(fact.label).assertIsDisplayed()
+            composeRule.onNodeWithText(fact.value).assertIsDisplayed()
+        }
+        val stage = composeRule.onNodeWithContentDescription(STAGE_TAG)
+            .getUnclippedBoundsInRoot()
+        val lastRow = composeRule.onNodeWithText(DemoShowcase.settingsFacts.last().value)
+            .getUnclippedBoundsInRoot()
+
+        assertTrue(
+            "the last metadata row ends below the stage",
+            lastRow.bottom <= stage.bottom,
+        )
+        assertTrue(
+            "the last metadata row is flush with the stage edge",
+            stage.bottom - lastRow.bottom >= MIN_BOTTOM_CLEARANCE,
+        )
+    }
+
+    @Test
     fun favoritesScreenScrollsAndExpandsASingleItem() {
         setStageContent { FavoritesScreen() }
 
@@ -126,6 +168,22 @@ class DemoShowcaseScreensTest {
         assertTrue("$description ends right of the stage", tile.right <= stage.right)
     }
 
+    /**
+     * The tile draws its inner decorative trim at a fixed inset, so the caption has to
+     * keep clear of it instead of sitting on the line.
+     */
+    private fun assertCaptionClearsTheTrim(tile: String, caption: String) {
+        val tileBounds = composeRule.onNodeWithContentDescription(tile)
+            .getUnclippedBoundsInRoot()
+        val captionBounds = composeRule.onNodeWithText(caption).getUnclippedBoundsInRoot()
+
+        val bottomGap = tileBounds.bottom - captionBounds.bottom
+        val leftGap = captionBounds.left - tileBounds.left
+
+        assertTrue("$caption sits $bottomGap dp above the tile edge", bottomGap >= MIN_TRIM_CLEARANCE)
+        assertTrue("$caption sits $leftGap dp inside the tile edge", leftGap >= MIN_TRIM_CLEARANCE)
+    }
+
     private fun setStageContent(
         width: Dp? = null,
         height: Dp? = null,
@@ -163,5 +221,7 @@ class DemoShowcaseScreensTest {
         const val LAST_ITEM_INDEX = LAST_ITEM_NUMBER - 1
         val NARROW_PANE_WIDTH = 320.dp
         val NARROW_PANE_HEIGHT = 380.dp
+        val MIN_TRIM_CLEARANCE = 12.dp
+        val MIN_BOTTOM_CLEARANCE = 8.dp
     }
 }

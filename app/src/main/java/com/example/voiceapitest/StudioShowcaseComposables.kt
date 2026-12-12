@@ -53,6 +53,10 @@ val ShowcasePanelShape = RoundedCornerShape(16.dp)
 
 private val ShowcaseTileShape = RoundedCornerShape(18.dp)
 private val ShowcaseTileCorner = 18.dp
+private val ShowcaseTileOuterTrimInset = 6.dp
+private val ShowcaseTileInnerInset = 10.dp
+private val ShowcaseTileTextHorizontalInset = 18.dp
+private val ShowcaseTileTextVerticalInset = 20.dp
 
 /**
  * Shared scaffolding for the four demo screens inside the Studio stage.
@@ -168,6 +172,9 @@ fun ShowcaseHairline(modifier: Modifier = Modifier) {
 /**
  * A saturated showcase tile. Grok's screen analysis relies on the colour being
  * unmistakable, so the fill stays fully saturated and only the trim is studio-toned.
+ *
+ * The inner trim is drawn at [ShowcaseTileInnerInset]; the text is padded past it so
+ * the title and caption never touch the decorative line at any tile height.
  */
 @Composable
 fun ShowcaseTile(
@@ -198,8 +205,8 @@ fun ShowcaseTile(
         Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(10.dp)
-                .size(10.dp)
+                .padding(ShowcaseTileTextHorizontalInset)
+                .size(8.dp)
                 .clip(RoundedCornerShape(3.dp))
                 .background(ink.copy(alpha = 0.5f)),
         )
@@ -207,7 +214,10 @@ fun ShowcaseTile(
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(
+                    horizontal = ShowcaseTileTextHorizontalInset,
+                    vertical = ShowcaseTileTextVerticalInset,
+                ),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Text(
@@ -232,20 +242,26 @@ fun ShowcaseTile(
 private fun ShowcaseTileGrain(edge: Color, ink: Color) {
     Canvas(modifier = Modifier.fillMaxSize()) {
         val stroke = 1.dp.toPx()
-        val inset = 7.dp.toPx()
-        val radius = (ShowcaseTileCorner - 5.dp).toPx()
+        val outerInset = ShowcaseTileOuterTrimInset.toPx()
+        val innerInset = ShowcaseTileInnerInset.toPx()
         drawRoundRect(
             color = ink.copy(alpha = 0.20f),
-            topLeft = Offset(inset, inset),
-            size = Size(size.width - inset * 2f, size.height - inset * 2f),
-            cornerRadius = CornerRadius(radius, radius),
+            topLeft = Offset(outerInset, outerInset),
+            size = Size(size.width - outerInset * 2f, size.height - outerInset * 2f),
+            cornerRadius = CornerRadius(
+                (ShowcaseTileCorner - ShowcaseTileOuterTrimInset).toPx(),
+                (ShowcaseTileCorner - ShowcaseTileOuterTrimInset).toPx(),
+            ),
             style = androidx.compose.ui.graphics.drawscope.Stroke(width = stroke),
         )
         drawRoundRect(
             color = edge.copy(alpha = 0.35f),
-            topLeft = Offset(inset * 2f, inset * 2f),
-            size = Size(size.width - inset * 4f, size.height - inset * 4f),
-            cornerRadius = CornerRadius(radius, radius),
+            topLeft = Offset(innerInset, innerInset),
+            size = Size(size.width - innerInset * 2f, size.height - innerInset * 2f),
+            cornerRadius = CornerRadius(
+                (ShowcaseTileCorner - ShowcaseTileInnerInset).toPx(),
+                (ShowcaseTileCorner - ShowcaseTileInnerInset).toPx(),
+            ),
             style = androidx.compose.ui.graphics.drawscope.Stroke(width = stroke),
         )
     }
