@@ -1,5 +1,6 @@
 package com.example.voiceapitest
 
+import com.example.voiceapitest.protocol.ToolResult
 import okhttp3.Request
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -9,6 +10,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * End-to-end JVM wiring test: the real [AudioStreamManager] with scripted sources drives
@@ -133,6 +135,101 @@ class MicFaultInjectionTest {
         )
     }
 
+    @Test
+    fun aFiveTurnSessionKeepsStreamingThroughBargeInToolCallAndRecovery() {
+        val rig = MicRig()
+        this.rig = rig
+        val engine = MultiTurnMicEngine(rig)
+        lateinit var created: VoiceApiClient
+        created = VoiceApiClient(
+            handleToolCall = { name, _, callId ->
+                created.sendToolCallResponse(ToolResult(callId = callId, output = "navigated:$name"))
+            },
+            audioFocusPlatform = RecordingFocus(),
+            debugApiKey = "",
+            audio = engine,
+        )
+        client = created
+        val socket = RecordingSocket()
+        created.establishSocket { listener ->
+            socketListener = listener
+            socket
+        }
+
+        // Turn 1: the session opens, greets once, and capture starts streaming PCM to the socket.
+        socketListener.onMessage(socket, """{"type":"session.updated"}""")
+        rig.factory.sources.single().feedSamples(4)
+        socket.awaitAppend(after = 0)
+        assertActive(created)
+        assertEquals("one-time greeting", 1, socket.frames("response.create").size)
+        val afterTurn1 = socket.appendCount()
+
+        // Turn 2: the assistant replies and the user barges in; playback is flushed but capture lives.
+        socketListener.onMessage(socket, """{"type":"response.created"}""")
+        socketListener.onMessage(socket, """{"type":"response.output_audio.delta","delta":"AQID"}""")
+        assertEquals("the reply was queued for playback", listOf("AQID"), engine.played)
+
+        socketListener.onMessage(socket, """{"type":"input_audio_buffer.speech_started"}""")
+        assertEquals("barge-in flushes the track", listOf("pause", "flush", "play"), engine.playbackCalls)
+        socketListener.onMessage(socket, """{"type":"response.output_audio.delta","delta":"stale"}""")
+        assertEquals("a stale delta after barge-in is dropped", listOf("AQID"), engine.played)
+
+        rig.factory.sources.single().feedSamples(4)
+        socket.awaitAppend(after = afterTurn1)
+        assertActive(created)
+        assertTrue("barge-in must keep capture open", rig.manager.isCapturing())
+        assertEquals("You are speaking", created.status.value)
+        val afterTurn2 = socket.appendCount()
+
+        // Turn 3: a tool call completes while capture keeps streaming.
+        socketListener.onMessage(
+            socket,
+            """{"type":"response.function_call_arguments.done","name":"navigate_to_screen","arguments":"{}","call_id":"call_1"}""",
+        )
+        socketListener.onMessage(socket, """{"type":"response.done"}""")
+        rig.factory.sources.single().feedSamples(4)
+        socket.awaitAppend(after = afterTurn2)
+        assertEquals("navigate_to_screen", created.lastTool.value)
+        assertEquals("the tool result is sent back", 1, socket.frames("conversation.item.create").size)
+        assertActive(created)
+        assertEquals("a tool call must not restart the mic", 1, rig.factory.sources.size)
+        val afterTurn3 = socket.appendCount()
+
+        // Turn 4: a mid-turn dead object replaces the source and streaming resumes from it.
+        rig.factory.sources.single().feedError(ScriptedMicSource.ERROR_DEAD_OBJECT)
+        val replacement = rig.awaitSource(1)
+        rig.awaitRestartOutcome("succeeded")
+        replacement.feedSamples(4)
+        socket.awaitAppend(after = afterTurn3)
+        assertActive(created)
+        assertTrue("the recovered capture is still live", rig.manager.isCapturing())
+        assertEquals(listOf(150L), rig.restartDelays())
+        val afterTurn4 = socket.appendCount()
+
+        // Turn 5: a normal post-recovery turn still streams, then disconnect leaves nothing behind.
+        socketListener.onMessage(socket, """{"type":"response.created"}""")
+        socketListener.onMessage(socket, """{"type":"response.output_audio.delta","delta":"BAUG"}""")
+        socketListener.onMessage(socket, """{"type":"input_audio_buffer.committed"}""")
+        replacement.feedSamples(4)
+        socket.awaitAppend(after = afterTurn4)
+        assertActive(created)
+        assertTrue("the session stayed connected across five turns", created.isConnected.value)
+
+        created.disconnect()
+
+        assertFalse(created.isConnected.value)
+        assertFalse(created.isSpeakActive.value)
+        assertEquals(MicHealthState.Idle, created.micHealthState.value)
+        assertTrue("the socket is closed on disconnect", socket.closes.isNotEmpty())
+        rig.assertNoLeaks()
+    }
+
+    private fun assertActive(client: VoiceApiClient) {
+        assertTrue("connected", client.isConnected.value)
+        assertTrue("speak active", client.isSpeakActive.value)
+        assertEquals(MicHealthState.Active, client.micHealthState.value)
+    }
+
     private class Session(val rig: MicRig, val client: VoiceApiClient, val focus: RecordingFocus)
 
     /**
@@ -190,5 +287,40 @@ class MicFaultInjectionTest {
         override fun close(code: Int, reason: String?): Boolean = true
 
         override fun cancel() = Unit
+    }
+
+    /**
+     * Records every client frame so a turn can assert what actually reached the wire. [awaitAppend]
+     * waits for new PCM rather than sleeping, which keeps each turn deterministic.
+     */
+    private class RecordingSocket : WebSocket {
+        private val sentFrames = CopyOnWriteArrayList<String>()
+        val closes = CopyOnWriteArrayList<Pair<Int, String?>>()
+
+        override fun request(): Request = Request.Builder().url("https://example.com/").build()
+
+        override fun queueSize(): Long = 0
+
+        override fun send(text: String): Boolean {
+            sentFrames.add(text)
+            return true
+        }
+
+        override fun send(bytes: ByteString): Boolean = true
+
+        override fun close(code: Int, reason: String?): Boolean {
+            closes.add(code to reason)
+            return true
+        }
+
+        override fun cancel() = Unit
+
+        fun appendCount(): Int = frames("input_audio_buffer.append").size
+
+        fun frames(type: String): List<String> = sentFrames.filter { it.contains("\"type\":\"$type\"") }
+
+        fun awaitAppend(after: Int) {
+            awaitUntil("PCM frames past $after") { appendCount() > after }
+        }
     }
 }

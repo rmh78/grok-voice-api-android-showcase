@@ -361,3 +361,104 @@ internal class MicRig(
         check(watchers.openCount == 0) { "silence watchers still open=${watchers.openCount}" }
     }
 }
+
+/**
+ * [AudioEngine] for a long multi-turn session: capture is the real [AudioStreamManager] with scripted
+ * sources, so restart recovery is exercised for real, while playback is faked because a JVM test
+ * cannot create an `AudioTrack`. Playback still runs through [AudioPipelineState], so barge-in and
+ * stale-delta handling behave exactly as in production.
+ */
+internal class MultiTurnMicEngine(val rig: MicRig) : AudioEngine {
+    private val playback = AudioPipelineState<Unit, PlaybackOutput>()
+
+    /** Base64 chunks the engine "played", in order. */
+    val played = CopyOnWriteArrayList<String>()
+
+    /** Pause/flush/play calls issued by barge-in, in order. */
+    val playbackCalls = CopyOnWriteArrayList<String>()
+
+    private val output = object : PlaybackOutput {
+        override fun pause() {
+            playbackCalls.add("pause")
+        }
+
+        override fun flush() {
+            playbackCalls.add("flush")
+        }
+
+        override fun play() {
+            playbackCalls.add("play")
+        }
+    }
+
+    private val manager get() = rig.manager
+
+    override val audioLevel = manager.audioLevel
+
+    override var onPlaybackIdle: (() -> Unit)? = null
+
+    override var onCaptureFailed: (() -> Unit)?
+        get() = manager.onCaptureFailed
+        set(value) {
+            manager.onCaptureFailed = value
+        }
+
+    override val micConditions = manager.micConditions
+
+    override fun setMicConditionListener(listener: ((MicCaptureConditions) -> Unit)?) =
+        manager.setMicConditionListener(listener)
+
+    override fun startCapture(onAudioData: (String) -> Unit): MicStartResult =
+        manager.startCapture(onAudioData)
+
+    override fun stopCapture() = manager.stopCapture()
+
+    override fun isCapturing(): Boolean = manager.isCapturing()
+
+    override fun isPlaybackActive(): Boolean = playback.isPlaybackActive()
+
+    override fun stopPlayback() {
+        val stopping = playback.beginStopPlayback()
+        if (stopping == null) {
+            playback.takeIdlePlaybackDevice()
+            notifyIdle()
+            return
+        }
+        if (stopping.thread === Thread.currentThread()) return
+        stopping.thread?.join()
+        playback.finishStopPlayback(stopping.epoch)
+        notifyIdle()
+    }
+
+    override fun playAudio(base64Audio: String): Boolean {
+        if (!playback.acceptsPlayback()) return false
+        return when (val enqueued = playback.enqueuePlayback(floatArrayOf(1f))) {
+            is PlaybackEnqueue.Start -> {
+                // No real track and no consumer thread: the chunk stays queued so playback reads as
+                // active until a barge-in flushes it or the session stops. That keeps the turn
+                // sequence deterministic instead of racing a drain thread.
+                playback.installPlaybackDevice(enqueued.epoch, output)
+                played.add(base64Audio)
+                true
+            }
+            PlaybackEnqueue.Queued -> {
+                played.add(base64Audio)
+                true
+            }
+            PlaybackEnqueue.Rejected -> false
+        }
+    }
+
+    override fun interruptPlayback() {
+        val track = playback.interruptPlayback() ?: return
+        flushPlaybackOutput(track)
+    }
+
+    override fun openPlayback() = playback.openPlayback()
+
+    override fun playbackUnderrunCount(): Int = 0
+
+    private fun notifyIdle() {
+        onPlaybackIdle?.invoke()
+    }
+}
