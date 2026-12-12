@@ -68,6 +68,7 @@ data class MainScreenData(
     val lastTool: String,
     val transcript: String,
     val userTranscript: String,
+    val micHealth: MicHealthState = MicHealthState.Idle,
 )
 
 private data class StudioTab(
@@ -388,7 +389,7 @@ private fun VoiceInspector(
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        InspectorHeader(live = live)
+        InspectorHeader(live = live, micHealth = data.micHealth)
         InspectorControls(
             data = data,
             onConnectChange = onConnectChange,
@@ -425,7 +426,7 @@ private fun VoiceInspector(
 }
 
 @Composable
-private fun InspectorHeader(live: InspectorLiveState) {
+private fun InspectorHeader(live: InspectorLiveState, micHealth: MicHealthState) {
     val accent = when (live) {
         InspectorLiveState.Listening -> MaterialTheme.colorScheme.primary
         InspectorLiveState.Muted -> MaterialTheme.colorScheme.tertiary
@@ -444,7 +445,51 @@ private fun InspectorHeader(live: InspectorLiveState) {
             style = MaterialTheme.typography.titleSmall,
             color = MaterialTheme.colorScheme.onSurface,
         )
+        MicStatusChip(state = micHealth)
         StudioStatusPill(label = live.label, accent = accent)
+    }
+}
+
+@Composable
+private fun MicStatusChip(state: MicHealthState) {
+    val scheme = MaterialTheme.colorScheme
+    val accent = when (state) {
+        MicHealthState.Active -> scheme.primary
+        MicHealthState.Muted -> scheme.onSurfaceVariant
+        MicHealthState.Silent -> scheme.tertiary
+        MicHealthState.Silenced -> scheme.secondary
+        MicHealthState.FocusLost -> scheme.error
+        MicHealthState.Error -> scheme.error
+        MicHealthState.Idle -> scheme.onSurfaceVariant
+    }
+    val labelColor = if (state == MicHealthState.Idle) {
+        accent.copy(alpha = 0.7f)
+    } else {
+        accent
+    }
+    Surface(
+        shape = CircleShape,
+        color = accent.copy(alpha = if (state == MicHealthState.Idle) 0.08f else 0.14f),
+        border = BorderStroke(1.dp, accent.copy(alpha = if (state == MicHealthState.Idle) 0.28f else 0.45f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(labelColor),
+            )
+            Spacer(modifier = Modifier.width(5.dp))
+            Text(
+                text = micStatusLabel(state),
+                style = MaterialTheme.typography.labelSmall,
+                color = labelColor,
+                maxLines = 1,
+            )
+        }
     }
 }
 
