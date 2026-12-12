@@ -1,45 +1,77 @@
-# GROK VOICE API TEST
+# Grok Voice Agent API — Android Showcase
 
-This repository contains an example **Android application** that demonstrates the easy integration
-of the **[Grok Voice Agent API](https://docs.x.ai/docs/guides/voice/agent)** using plain websocket communication.  No text-to-speech or
-speech-to-text lib is needed, as the Grok Voice Agent API uses base64 encoded voice data directly.
+A small Android app that talks to the **[Grok Voice Agent API](https://docs.x.ai/docs/guides/voice/agent)**
+over a plain WebSocket. No speech-to-text or text-to-speech library is involved: the app sends
+base64 PCM16 audio and plays back the PCM audio the server streams.
 
-The client uses model `grok-voice-3.0` and voice `liora`. The realtime socket is `wss://api.x.ai/v1/realtime?model=grok-voice-3.0`.
+The client uses model `grok-voice-3.0` and voice `liora`. The realtime socket is
+`wss://api.x.ai/v1/realtime?model=grok-voice-3.0`.
+
+## Key features
+
+- **Hands-free Auto-Turn.** The session sets `turn_detection` to `server_vad`, so the server decides
+  when the user starts and stops speaking. There is no push-to-talk: the microphone opens as soon as
+  the session is updated and stays open.
+- **Barge-in.** On `input_audio_buffer.speech_started` the app flushes the queued playback, so Grok
+  stops talking the moment the user speaks.
+- **Capture effects.** `AcousticEchoCanceler`, `NoiseSuppressor` and `AutomaticGainControl` are
+  attached to the `AudioRecord` session when the device supports them. Missing or failing effects are
+  logged and skipped; capture keeps running.
+- **Live transcript.** Both sides are shown in the Voice Inspector: what Grok heard the user say
+  (input transcription with `grok-transcribe`) and Grok's reply transcript.
+- **One-time greeting.** After `session.updated`, the client asks for a single short German greeting
+  that mentions screen switching and screen analysis. It is sent once per connection.
+- **Session lifecycle.** `onStop` disconnects the session, except during a configuration change, where
+  the `ViewModel` keeps the socket alive. The app answers server `ping` events with `pong`, holds and
+  releases audio focus around capture and playback, and stops audio when focus is lost.
+- **Dark Studio Split UI.** An adaptive layout in the current Studio dark theme: a vertical split
+  (app stage on top, Voice Inspector below) for compact portrait windows under 600 dp wide, a
+  side-by-side split everywhere else, including landscape phones and tablets. The Voice Inspector keeps
+  its controls pinned above the transcript scroll and shows an 18-bar input level meter, the session
+  status with a short session badge, and the last tool Grok called. The four demo screens (Home,
+  Favorites, Settings, Music) are restyled for this layout.
 
 ## Use cases
 
-The app uses **custom tools configuration** to let the voice model call Android functions for some use-cases:
+The session declares custom tools, so the model can act on the UI instead of only talking:
 
-- Use voice command for navigation between the different app screens (NavGraph).
-  ```
-  Navigate to the "home" screen.
-  ```
-  ```
-  Navigate to the "favorites" screen.
-  ```
-  ```
-  Navigate to the "settings" screen.
-  ```
-  ```
-  Navigate to the "music" screen.
-  ```
+| Tool | What it does |
+| --- | --- |
+| `navigate_to_screen` | Navigates to `home`, `favorites`, `settings` or `music`. |
+| `goto_item` | Scrolls the Favorites list to an item and expands it (index 1–20). |
+| `analyze_ui_with_ui_tree` | Dumps the accessibility tree of the app stage and returns it as JSON. |
+| `web_search` | Built-in server tool. |
 
-- Use voice command to scroll to an item inside the list (favorites screen).
-  ```
-  Goto item 5.
-  ```
-  
-- Use voice command to analyze the content of the current screen.
-  ```
-  Analyze the screen.
-  ```
+Try:
+
+```
+Navigate to the "home" screen.
+```
+
+```
+Navigate to the "favorites" screen.
+```
+
+```
+Goto item 5.
+```
+
+```
+Analyze the screen.
+```
+
+Screen analysis runs through `UiTreeDumpService` (accessibility service) and `UiTreeDumpJob`: the app
+dumps the tree rooted at the `nav_host` content description and answers the tool call with a JSON list
+of labelled, interactive elements and their screen bounds. `MainActivity.handleToolCall` also has a
+branch for a `analyze_ui_with_screenshot` call that captures the current view and sends it to
+`VisionApiClient`, but the session does not advertise that tool, so the model only sees
+`analyze_ui_with_ui_tree`.
 
 ## Demo Video
 
 https://github.com/user-attachments/assets/2b04e8b2-741a-4d42-92be-8fd016355cdc
 
 https://github.com/user-attachments/assets/0b63de3d-aa86-498b-8cd5-dd6bca516b18
-
 
 ## App Screenshots
 
@@ -49,25 +81,92 @@ https://github.com/user-attachments/assets/0b63de3d-aa86-498b-8cd5-dd6bca516b18
 
 ## Platform
 
-`app/build.gradle.kts` sets `minSdk` to 24, `targetSdk` to 36, and `compileSdk` to 37 with minor API level 1. `gradle/libs.versions.toml` sets Android Gradle Plugin 9.5.3 and Kotlin 2.5.0. `gradle/wrapper/gradle-wrapper.properties` sets Gradle 9.9.3.
+| Setting | Value | Source |
+| --- | --- | --- |
+| `minSdk` | 24 | `app/build.gradle.kts` |
+| `targetSdk` | 36 | `app/build.gradle.kts` |
+| `compileSdk` | 37 (minor API level 1) | `app/build.gradle.kts` |
+| Android Gradle Plugin | 9.5.3 | `gradle/libs.versions.toml` |
+| Kotlin | 2.5.0 | `gradle/libs.versions.toml` |
+| Gradle | 9.9.3 | `gradle/wrapper/gradle-wrapper.properties` |
+| Java / JVM target | 11 | `app/build.gradle.kts` |
 
-## Installation
+The activity calls `enableEdgeToEdge()`, and the screen applies safe-drawing, display-cutout and
+system-bar insets, so it draws correctly behind the system bars on Android 15 and later.
+
+The app contains no native code. The only ELF binaries in the APK are the `.so` files shipped by the
+AndroidX libraries, and they are 16 KB page-size aligned, so the app runs on 16 KB page-size devices
+and emulator images.
+
+## Installation & Usage
 
 1. Add your API key as `XAI_API_KEY` in `local.properties`. See [Credentials](#credentials).
-2. Open the project in Android Studio.
-3. Start an Android emulator with the microphone enabled and install the app. The emulator microphone is flaky. See [issue #1](https://github.com/rmh78/grok-voice-api-android-showcase/issues/1).
-4. Toggle "Connect" button to start the Grok Voice Agent session.
-5. Toggle "Speak" button and start speaking.
+2. Open the project in Android Studio and run the app on a device or emulator. Grant the microphone
+   permission when asked.
+3. When the dialog appears, enable the `UiTreeDumpService` accessibility service. Screen analysis
+   needs it; the rest of the app works without it.
+4. Tap **Connect** in the Voice Inspector. The session configures itself and Grok greets you once.
+5. Speak. The microphone is already open, and the server decides when your turn ends. The level meter
+   and both transcript cards update live.
+6. Tap **Mute** to stop sending audio and **Unmute** to resume. Tap **Disconnect** to end the session.
+
+### Android emulator microphone tips
+
+The emulator microphone is flaky; see [issue #1](https://github.com/rmh78/grok-voice-api-android-showcase/issues/1).
+
+- Route the host microphone into the emulator with the emulator console:
+
+  ```
+  adb emu avd hostmicon
+  ```
+
+  Use `adb emu avd hostmicoff` to send silence instead.
+- If the input level drops to zero right after you start, wait for the emulated audio service to
+  finish tearing down the previous stream before connecting again:
+
+  ```
+  adb logcat | grep android.hardware.audio.service
+  ```
+
+  Start when you see `threadLoop: entering standby`.
+
+## Debug session logging
+
+Debug builds write a per-session NDJSON log through `DebugVoiceSessionLogger`; release builds get
+`NoOpVoiceSessionLogger`, so nothing is written unless `BuildConfig.DEBUG` is true.
+
+- **Location:** `filesDir/voice-logs/<sessionId>.ndjson`, that is
+  `/data/data/com.example.voiceapitest/files/voice-logs/`.
+- **Session id:** eight lowercase hex characters, for example `a3f9c2d1`. The same id is appended to
+  the status line and error message in the Voice Inspector (`· session a3f9c2d1`).
+- **Format:** one JSON object per line with `t` (milliseconds since session start), `ts` (epoch
+  milliseconds) and `kind`.
+- **Kinds:** `start`, `ws.connecting`, `ws.open`, `token.ok`, `client`, `server`, `audio.in`,
+  `audio.out.first`, `audio.out`, `play.stop`, `ws.close`, `stop` and `error`.
+- **Audio summaries:** `audio.in` aggregates 2-second windows (chunks, bytes, `rms_max`, `rms_avg`).
+  `audio.out` summarises each reply (deltas, bytes, `audio_ms`, `wall_ms`, `max_gap_ms`, `underruns`).
+- **Redaction:** bearer tokens, `xai-` keys and raw base64 audio never reach the file; secret-looking
+  keys are replaced with `[redacted]`.
+- **Flushing:** lines are buffered and flushed every 1 second or every 200 lines, and on session end.
+  A single line longer than 16,000 characters is dropped.
+
+Pull a session after the run:
+
+```
+adb shell run-as com.example.voiceapitest ls files/voice-logs
+adb exec-out run-as com.example.voiceapitest cat files/voice-logs/<sessionId>.ndjson > session.ndjson
+```
 
 ## Build and test
 
-Build the debug APK, run unit tests, and run lint.
+Build the debug APK, run the unit tests, and run lint.
 
 ```
 ./gradlew assembleDebug testDebugUnitTest lint
 ```
 
-Run the Compose UI tests on a connected device or emulator. The tests stay on the device and leave `XAI_API_KEY` unread.
+Run the Compose UI tests on a connected device or emulator. The tests stay on the device and do not
+read `XAI_API_KEY`.
 
 ```
 ./gradlew connectedDebugAndroidTest
@@ -75,13 +174,21 @@ Run the Compose UI tests on a connected device or emulator. The tests stay on th
 
 ## Credentials
 
-A debug build reads `XAI_API_KEY` from `local.properties`. When that property is missing or blank, the build uses the `XAI_API_KEY` environment variable. When both are unset, the field is empty. The app shows a status and does not open the voice socket. Create a key in the [xAI console](https://console.x.ai/).
+A debug build reads `XAI_API_KEY` from `local.properties`. If that property is missing or blank, the
+build falls back to the `XAI_API_KEY` environment variable. If both are unset, the field is empty: the
+app shows a status message and never opens the socket. Create a key in the
+[xAI console](https://console.x.ai/).
 
-A release build always leaves `XAI_API_KEY` empty. Mint a short-lived token on your backend. Pass that token to `BearerTokenProvider`. The backend calls `POST https://api.x.ai/v1/realtime/client_secrets` and sends the long-lived key as `Authorization: Bearer`. The body sets `expires_after.seconds`. The voice socket sends the response field `value` as `Authorization: Bearer`.
+A release build always leaves `XAI_API_KEY` empty. Mint a short-lived token on your backend and pass
+it to `BearerTokenProvider`. The backend calls `POST https://api.x.ai/v1/realtime/client_secrets`
+with the long-lived key as `Authorization: Bearer` and sets `expires_after.seconds` in the body. The
+voice socket then sends the `value` field of that response as `Authorization: Bearer`.
 
-`VisionApiClient` calls `/v1/chat/completions` with the debug `XAI_API_KEY` and cannot use a Realtime ephemeral token, so a release app should proxy vision calls through its backend.
+`VisionApiClient` calls `/v1/chat/completions` with model `grok-4` and the debug `XAI_API_KEY`. A
+Realtime ephemeral token does not work there, so a release app should proxy vision calls through its
+backend.
 
-The accessibility service `UiTreeDumpService` can also be enabled using adb commands.
+The accessibility service `UiTreeDumpService` can also be enabled from adb:
 
 ```
 adb shell settings put secure enabled_accessibility_services com.example.voiceapitest/.UiTreeDumpService
