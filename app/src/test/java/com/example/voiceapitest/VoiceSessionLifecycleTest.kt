@@ -4,6 +4,8 @@ import com.example.voiceapitest.protocol.RealtimeProtocol
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Request
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -123,7 +125,11 @@ class VoiceSessionLifecycleTest {
         assertTrue(session.client.isConnected.value)
         assertTrue(session.client.isSpeakActive.value)
         assertEquals("Connected", session.client.status.value)
-        assertTrue(active.sent.isEmpty())
+        assertEquals(1, active.sent.size)
+        val greeting = json.parseToJsonElement(active.sent.single()).jsonObject
+        assertEquals("response.create", greeting.getValue("type").jsonPrimitive.content)
+        assertTrue(greeting.getValue("response").jsonObject.containsKey("instructions"))
+        assertTrue(stale.sent.isEmpty())
         assertEquals(listOf(1000 to "old-secret"), active.closes)
         assertTrue(stale.closes.isEmpty())
         assertEquals(listOf("request"), session.focus.calls)

@@ -100,7 +100,7 @@ class ToolCallBatchTest {
             listOf(
                 ClientEvent.FunctionCallOutput(callId = "c1", output = "one"),
                 ClientEvent.FunctionCallOutput(callId = "c2", output = "two"),
-                ClientEvent.ResponseCreate,
+                ClientEvent.ResponseCreate(),
             ),
             sent,
         )
@@ -119,7 +119,7 @@ class ToolCallBatchTest {
         assertEquals(
             listOf(
                 ClientEvent.FunctionCallOutput(callId = "c1", output = "only"),
-                ClientEvent.ResponseCreate,
+                ClientEvent.ResponseCreate(),
             ),
             sent,
         )
@@ -141,7 +141,7 @@ class ToolCallBatchTest {
             listOf(
                 ClientEvent.FunctionCallOutput(callId = "c1", output = "one"),
                 ClientEvent.FunctionCallOutput(callId = "c2", output = "two"),
-                ClientEvent.ResponseCreate,
+                ClientEvent.ResponseCreate(),
             ),
             sent,
         )
@@ -165,7 +165,7 @@ class ToolCallBatchTest {
         assertEquals(
             listOf(
                 ClientEvent.FunctionCallOutput(callId = "c2", output = "two"),
-                ClientEvent.ResponseCreate,
+                ClientEvent.ResponseCreate(),
             ),
             sent,
         )
@@ -194,7 +194,7 @@ class ToolCallBatchTest {
         assertEquals(
             listOf(
                 ClientEvent.FunctionCallOutput(callId = "c1", output = "one"),
-                ClientEvent.ResponseCreate,
+                ClientEvent.ResponseCreate(),
             ),
             sent,
         )
@@ -203,7 +203,7 @@ class ToolCallBatchTest {
     private fun completedTurn(vararg results: Pair<String, String>): List<ClientEvent> =
         results.map { (callId, output) ->
             ClientEvent.FunctionCallOutput(callId = callId, output = output)
-        } + ClientEvent.ResponseCreate
+        } + ClientEvent.ResponseCreate()
 }
 
 private class ManualClock {

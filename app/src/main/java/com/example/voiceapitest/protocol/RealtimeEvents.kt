@@ -146,7 +146,9 @@ internal sealed interface ClientEvent {
         val output: String,
     ) : ClientEvent
 
-    data object ResponseCreate : ClientEvent
+    data class ResponseCreate(
+        val instructions: String? = null,
+    ) : ClientEvent
 }
 
 internal class RealtimeProtocolException(
