@@ -2,14 +2,19 @@ package com.example.voiceapitest
 
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Request
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 class MicHealthIntegrationTest {
     @Test
@@ -99,12 +104,55 @@ class MicHealthIntegrationTest {
         assertEquals(MicHealthState.FocusLost, session.client.micHealthState.value)
     }
 
-    private class Session(captureRate: Int = AudioStreamManager.SAMPLE_RATE) {
-        val audio = RecordingAudio(captureRate)
+    @Test
+    fun abandoningAudioFocusEmitsAFocusChangeAbandonEvent() = withLog { log ->
+        val session = Session(voiceLog = log.logger)
+        session.open()
+        session.client.startSpeak()
+        assertEquals(MicHealthState.Active, session.client.micHealthState.value)
+
+        session.client.disconnect()
+        log.logger.flush()
+
+        val abandon = log.lines()
+            .filter { it.stringOrNull("kind") == "focus.change" }
+            .single { it.stringOrNull("event") == "abandon" }
+        assertEquals("false", abandon.getValue("held").jsonPrimitive.content)
+    }
+
+    @Test
+    fun anEarlySilencedConditionIsNotClobberedByStartCapture() {
+        val session = Session(
+            startConditions = MicCaptureConditions(active = true, silenced = true),
+        )
+        session.open()
+        session.client.startSpeak()
+
+        assertEquals(MicHealthState.Silenced, session.client.micHealthState.value)
+    }
+
+    @Test
+    fun anEarlySilentConditionSurvivesStartCapture() {
+        val session = Session(
+            startConditions = MicCaptureConditions(active = true, silent = true),
+        )
+        session.open()
+        session.client.startSpeak()
+
+        assertEquals(MicHealthState.Silent, session.client.micHealthState.value)
+    }
+
+    private class Session(
+        captureRate: Int = AudioStreamManager.SAMPLE_RATE,
+        startConditions: MicCaptureConditions? = null,
+        voiceLog: VoiceSessionLogger = NoOpVoiceSessionLogger,
+    ) {
+        val audio = RecordingAudio(captureRate, startConditions)
         val client = VoiceApiClient(
             handleToolCall = { _, _, _ -> },
             debugApiKey = "",
             audio = audio,
+            voiceLog = voiceLog,
         )
         private val socket = ScriptedSocket()
         private lateinit var listener: WebSocketListener
@@ -120,6 +168,7 @@ class MicHealthIntegrationTest {
 
     private class RecordingAudio(
         private val captureRate: Int,
+        private val startConditions: MicCaptureConditions? = null,
     ) : AudioEngine {
         private val level = MutableStateFlow(0f)
         private val conditions = MutableStateFlow(MicCaptureConditions.Idle)
@@ -141,7 +190,11 @@ class MicHealthIntegrationTest {
             conditionListener?.invoke(next)
         }
 
-        override fun startCapture(onAudioData: (String) -> Unit): Int = captureRate
+        override fun startCapture(onAudioData: (String) -> Unit): Int {
+            // An engine can report an OS-silenced condition as soon as capture is granted.
+            startConditions?.let(::push)
+            return captureRate
+        }
 
         override fun stopCapture() {
             stopCalls += "stopCapture"
@@ -173,4 +226,40 @@ class MicHealthIntegrationTest {
 
         override fun cancel() = Unit
     }
+
+    private class SessionLog(private val directory: File) {
+        var now = 1_000L
+        val logger = DebugVoiceSessionLogger(
+            directory = directory,
+            clock = { now },
+            sessionIds = { "abcd1234" },
+            scheduler = SilentScheduler,
+        )
+
+        fun lines(): List<JsonObject> {
+            val file = File(directory, "abcd1234.ndjson")
+            if (!file.isFile) return emptyList()
+            return file.readLines()
+                .filter { it.isNotBlank() }
+                .map { Json.parseToJsonElement(it).jsonObject }
+        }
+
+        private object SilentScheduler : FlushScheduler {
+            override fun schedule(delayMs: Long, task: () -> Unit) = Unit
+
+            override fun cancel() = Unit
+        }
+    }
+
+    private fun withLog(block: (SessionLog) -> Unit) {
+        val directory = Files.createTempDirectory("mic-health").toFile()
+        try {
+            block(SessionLog(directory))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    private fun JsonObject.stringOrNull(name: String): String? =
+        get(name)?.jsonPrimitive?.content
 }

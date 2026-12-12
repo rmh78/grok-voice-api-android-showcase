@@ -43,7 +43,7 @@ class VoiceApiClient internal constructor(
             if (!granted) micHealth.setFocusLost(true)
         }
 
-        override fun focusAbandoned() = Unit
+        override fun focusAbandoned() = micDiagnostics.focusAbandoned()
     }
     private val micHealth = MicHealthMonitor()
     private val audioFocus = AudioFocusCoordinator(
@@ -521,7 +521,9 @@ class VoiceApiClient internal constructor(
         }
         micHealth.setMuted(false)
         micHealth.setFocusLost(false)
-        micHealth.setConditions(MicCaptureConditions(active = true))
+        // Keep whatever the engine already reported during startCapture (early silenced/silent/error)
+        // instead of overwriting it with a blank active condition.
+        micHealth.setConditions(audioManager.micConditions.value.copy(active = true))
         audioFocus.onSignal(AudioFocusSignal.CaptureStarted)
         _isSpeakActive.value = true
         publishStatus("Ready to speak")
