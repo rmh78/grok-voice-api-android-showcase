@@ -106,7 +106,7 @@ class HalfDuplexLifecycleTest {
 
         session.socket.deliver("""{"type":"response.done"}""")
         session.audio.playbackActive = false
-        session.audio.releasePlayback()
+        session.audio.drainSink()
 
         assertFalse(session.audio.inputGated)
         assertEquals("still one record", 1, session.audio.opens)
@@ -140,7 +140,7 @@ class HalfDuplexLifecycleTest {
             session.socket.deliver("""{"type":"response.created"}""")
             session.socket.deliver(AUDIO_DELTA)
             session.audio.playbackActive = true
-            session.audio.releasePlayback()
+            session.audio.drainSink()
             assertEquals("reply $index must not reopen the record", 1, session.audio.opens)
 
             session.sendToolResult(index)
@@ -173,7 +173,7 @@ class HalfDuplexLifecycleTest {
 
         session.socket.deliver("""{"type":"response.done"}""")
         session.audio.playbackActive = false
-        session.audio.releasePlayback()
+        session.audio.drainSink()
 
         assertFalse("the gate lifts once the sink is released", session.audio.inputGated)
         session.audio.captureChunk()
@@ -200,7 +200,61 @@ class HalfDuplexLifecycleTest {
     }
 
     @Test
-    fun aFollowUpStartingBeforeTheFirstReleaseStaysGatedAcrossBothReplies() {
+    fun threeRepliesMergedIntoOneDrainLiftTheGateOnce() {
+        val session = halfDuplexSession()
+        session.open()
+        session.finishReply()
+        val releasesBefore = session.audio.releases
+
+        // Two chained replies whose audio all lands in the same sink, then one drain for all of it.
+        session.firstReplyPlaysAndCallsATool()
+        session.sendToolResult(1)
+        session.socket.deliver("""{"type":"response.created"}""")
+        session.socket.deliver(AUDIO_DELTA)
+        session.socket.deliver("""{"type":"response.done"}""")
+        session.socket.deliver("""{"type":"response.created"}""")
+        session.socket.deliver(AUDIO_DELTA)
+        session.socket.deliver("""{"type":"response.done"}""")
+
+        assertTrue(session.audio.inputGated)
+
+        session.audio.playbackActive = false
+        session.audio.drainSink()
+
+        assertFalse("one drained sink finishes every reply in it", session.audio.inputGated)
+        assertEquals("one release for one sink", releasesBefore + 1, session.audio.releases)
+        assertEquals(1, session.audio.opens)
+        assertEquals(MicHealthState.Active, session.client.micHealthState.value)
+        assertFalse(session.client.status.value.startsWith("Voice assistant is answering"))
+    }
+
+    @Test
+    fun aToolOnlyFollowUpThatWritesNoAudioDoesNotWedgeTheGate() {
+        val session = halfDuplexSession()
+        session.open()
+        session.finishReply()
+
+        session.firstReplyPlaysAndCallsATool()
+        session.sendToolResult(1)
+        session.audio.playbackActive = false
+        session.audio.drainSink()
+        assertTrue("the follow-up is still coming", session.audio.inputGated)
+
+        // The follow-up answers with another tool call and never writes audio.
+        session.socket.deliver("""{"type":"response.created"}""")
+        session.socket.deliver(
+            """{"type":"response.function_call_arguments.done","name":"analyze_ui_with_ui_tree",""" +
+                """"arguments":"{}","call_id":"call_2"}""",
+        )
+        session.socket.deliver("""{"type":"response.done"}""")
+
+        assertFalse("a reply with no audio ends on response.done", session.audio.inputGated)
+        assertEquals(1, session.audio.opens)
+        assertEquals(MicHealthState.Active, session.client.micHealthState.value)
+    }
+
+    @Test
+    fun aFollowUpStartingWhileTheFirstSinkDrainsHoldsTheGateUntilItFinishes() {
         val session = halfDuplexSession()
         session.open()
         session.finishReply()
@@ -208,27 +262,30 @@ class HalfDuplexLifecycleTest {
         session.firstReplyPlaysAndCallsATool()
         session.sendToolResult(1)
 
-        // Reply #2 starts while reply #1's audio is still draining.
+        // Reply #2 starts while reply #1's sink is still draining, but its audio has not arrived yet, so
+        // its audio will go into a new sink once reply #1's has drained.
         session.socket.deliver("""{"type":"response.created"}""")
-        session.socket.deliver(AUDIO_DELTA)
-
         assertTrue("reply #2 must keep the gate engaged", session.audio.inputGated)
 
-        // Reply #1's sink releases now. It must not lift the gate under reply #2.
+        // Reply #1's sink drains now. Reply #2 has not ended, so the gate must stay engaged.
         session.audio.playbackActive = false
-        session.audio.releasePlayback()
+        session.audio.drainSink()
 
-        assertTrue("reply #1's late release must keep the gate engaged", session.audio.inputGated)
+        assertTrue("reply #1's earlier release must keep the gate engaged", session.audio.inputGated)
         assertEquals("no reply may reopen the record", 1, session.audio.opens)
         assertEquals(MicHealthState.Paused, session.client.micHealthState.value)
+        assertEquals("duplex.hold", session.log.lastDuplexKind())
 
-        // Only when reply #2 has ended and drained may the gate lift.
+        // Reply #2's audio lands in the next sink, and its own drain is what lifts the gate.
+        val releasesBefore = session.audio.releases
+        session.socket.deliver(AUDIO_DELTA)
         session.socket.deliver("""{"type":"response.done"}""")
         session.audio.playbackActive = false
-        session.audio.releasePlayback()
+        session.audio.drainSink()
 
         assertFalse(session.audio.inputGated)
         assertEquals("still one record for the whole session", 1, session.audio.opens)
+        assertEquals("each sink releases exactly once", releasesBefore + 1, session.audio.releases)
         assertTrue(session.client.isSpeakActive.value)
         assertEquals(MicHealthState.Active, session.client.micHealthState.value)
     }
@@ -245,7 +302,7 @@ class HalfDuplexLifecycleTest {
         // Reply #1's sink releases before the server has confirmed reply #2. The tool result already
         // asked for it, so the gate must stay engaged.
         session.audio.playbackActive = false
-        session.audio.releasePlayback()
+        session.audio.drainSink()
 
         assertTrue("a requested follow-up must hold the gate", session.audio.inputGated)
         assertEquals(MicHealthState.Paused, session.client.micHealthState.value)
@@ -257,7 +314,7 @@ class HalfDuplexLifecycleTest {
         // The gate lifts only once reply #2 has ended and its audio has drained.
         session.socket.deliver("""{"type":"response.done"}""")
         session.audio.playbackActive = false
-        session.audio.releasePlayback()
+        session.audio.drainSink()
 
         assertFalse(session.audio.inputGated)
         assertEquals(1, session.audio.opens)
@@ -273,7 +330,7 @@ class HalfDuplexLifecycleTest {
         session.firstReplyPlaysAndCallsATool()
         session.sendToolResult(1)
         session.audio.playbackActive = false
-        session.audio.releasePlayback()
+        session.audio.drainSink()
         assertTrue(session.audio.inputGated)
 
         // Reply #2 answers with text only and reports done without ever writing audio.
@@ -294,7 +351,7 @@ class HalfDuplexLifecycleTest {
         session.firstReplyPlaysAndCallsATool()
         session.sendToolResult(1)
         session.audio.playbackActive = false
-        session.audio.releasePlayback()
+        session.audio.drainSink()
         assertTrue(session.audio.inputGated)
 
         session.socket.deliver("""{"type":"error","error":{"message":"rate limited"}}""")
@@ -314,7 +371,7 @@ class HalfDuplexLifecycleTest {
         session.socket.deliver("""{"type":"response.created"}""")
         session.socket.deliver(AUDIO_DELTA)
         session.audio.playbackActive = false
-        session.audio.releasePlayback()
+        session.audio.drainSink()
 
         assertFalse("full duplex never gates capture", session.audio.inputGated)
         session.audio.captureChunk()
@@ -355,7 +412,7 @@ class HalfDuplexLifecycleTest {
 
         // The one sink drains and releases, so both replies' audio has been heard.
         session.audio.playbackActive = false
-        session.audio.releasePlayback()
+        session.audio.drainSink()
 
         assertFalse("one drained sink finishes both replies", session.audio.inputGated)
         assertTrue(session.client.isSpeakActive.value)
@@ -383,7 +440,7 @@ class HalfDuplexLifecycleTest {
 
         // Reply #1's audio drains first, before reply #2 has reported response.done.
         session.audio.playbackActive = false
-        session.audio.releasePlayback()
+        session.audio.drainSink()
 
         assertTrue("reply #2 is still in flight", session.audio.inputGated)
         assertEquals("duplex.hold", session.log.lastDuplexKind())
@@ -409,7 +466,7 @@ class HalfDuplexLifecycleTest {
 
         session.socket.deliver("""{"type":"response.done"}""")
         session.audio.playbackActive = false
-        session.audio.releasePlayback()
+        session.audio.drainSink()
 
         assertEquals("gating must not unmute the user", MicHealthState.Muted, session.client.micHealthState.value)
         assertFalse(session.client.isSpeakActive.value)
@@ -466,7 +523,7 @@ class HalfDuplexLifecycleTest {
             socket.deliver(AUDIO_DELTA)
             socket.deliver("""{"type":"response.done"}""")
             audio.playbackActive = false
-            audio.releasePlayback()
+            audio.drainSink()
         }
 
         /** Lets one chunk through and returns everything the client sent so far. */
@@ -475,7 +532,7 @@ class HalfDuplexLifecycleTest {
             socket.deliver(AUDIO_DELTA)
             socket.deliver("""{"type":"response.done"}""")
             audio.playbackActive = true
-            audio.releasePlayback()
+            audio.drainSink()
             audio.captureChunk()
         }
 

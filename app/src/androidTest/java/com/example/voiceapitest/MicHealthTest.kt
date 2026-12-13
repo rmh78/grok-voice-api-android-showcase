@@ -163,6 +163,145 @@ class MicHealthTest {
         awaitNoThreads("an audio thread to outlive half duplex", CAPTURE_THREAD_NAMES + PLAYBACK_THREAD_NAME)
     }
 
+    @Test
+    fun twoChainedRepliesInOneSinkReleaseExactlyOnce() {
+        manager.halfDuplex = true
+        manager.onCaptureFailed = { probe.captureFailed = true }
+        val released = AtomicInteger()
+        manager.onPlaybackReleased = { released.incrementAndGet() }
+
+        assertEquals(
+            MicStartResult.Started(AudioStreamManager.SAMPLE_RATE),
+            manager.startCapture(probe.onAudioData),
+        )
+        probe.awaitChunks(1, "the single record to start delivering PCM")
+
+        // Reply #1's audio goes into the sink and its reply ends, so the sink starts draining.
+        manager.inputGated = true
+        manager.openPlayback()
+        List(CHUNKS_PER_BURST) { tone(it) }.forEach { chunk ->
+            assertTrue("reply #1 enqueue was rejected", manager.playAudio(chunk))
+        }
+        manager.finishPlayback()
+
+        // Reply #2's audio arrives while reply #1 is still draining. The real engine queues it into the
+        // same `AudioTrack`, which is why the merged drain happens at all.
+        Thread.sleep(DRAIN_OVERLAP_MS)
+        List(CHUNKS_PER_BURST) { tone(it) }.forEach { chunk ->
+            assertTrue("reply #2 enqueue was rejected", manager.playAudio(chunk))
+        }
+        manager.finishPlayback()
+
+        awaitCondition("the merged sink to drain", CAPTURE_TIMEOUT_MS) { released.get() > 0 }
+        Thread.sleep(SETTLE_MS)
+
+        assertEquals("one sink drains once, however many replies it held", 1, released.get())
+        assertFalse("playback must not stay active", manager.isPlaybackActive())
+        assertTrue("the record must stay open across both replies", manager.isCapturing())
+        assertFalse("half-duplex capture was escalated as failed", probe.captureFailed)
+
+        manager.inputGated = false
+        val gatedAt = probe.chunks()
+        probe.awaitChunks(gatedAt + 1, "PCM once the merged drain lifts the gate")
+
+        manager.stopCapture()
+        assertFalse("capture still reports running after stop", manager.isCapturing())
+        awaitNoThreads("an audio thread to outlive the merged drain", CAPTURE_THREAD_NAMES + PLAYBACK_THREAD_NAME)
+    }
+
+    @Test
+    fun theRealClientReturnsToListeningAfterAMergedDrain() {
+        val audio = AudioStreamManager()
+        val socket = DeviceSocket()
+        val log = DeviceLog()
+        val client = VoiceApiClient(handleToolCall = { _, _, _ -> }, debugApiKey = "", audio = audio, voiceLog = log)
+        try {
+            audio.onCaptureFailed = { fail("the record gave up during the merged drain") }
+            client.establishSocket { listener -> socket.listener = listener; socket }
+            socket.deliver("""{"type":"session.updated"}""")
+            assertEquals("the greeting gates the microphone", MicHealthState.Paused, client.micHealthState.value)
+            assertTrue(audio.inputGated)
+
+            // Reply #1 plays and calls a tool, so the client asks for a follow-up reply.
+            socket.deliver("""{"type":"response.created"}""")
+            socket.deliver(audioDelta(tone(0)))
+            socket.deliver(
+                """{"type":"response.function_call_arguments.done","name":"navigate_to_screen",""" +
+                    """"arguments":"{\"destination\":\"settings\"}","call_id":"call_1"}""",
+            )
+            socket.deliver("""{"type":"response.done"}""")
+            client.sendToolCallResponse(com.example.voiceapitest.protocol.ToolResult("call_1", "ok"))
+
+            // Reply #2's audio arrives while reply #1 is draining, so both share one `AudioTrack` and
+            // leave it in one release. That single release is what must lift the gate.
+            Thread.sleep(DRAIN_OVERLAP_MS)
+            socket.deliver("""{"type":"response.created"}""")
+            socket.deliver(audioDelta(tone(1)))
+            socket.deliver("""{"type":"response.done"}""")
+
+            awaitCondition("the merged drain to lift the gate", CAPTURE_TIMEOUT_MS) { !audio.inputGated }
+            Thread.sleep(SETTLE_MS)
+
+            assertTrue("the client must listen again", client.isSpeakActive.value)
+            assertEquals("the chip must not stay paused", MicHealthState.Active, client.micHealthState.value)
+            assertFalse(
+                "the status must not stay on answering",
+                client.status.value.contains("answering", ignoreCase = true),
+            )
+            assertTrue("the record must stay open", audio.isCapturing())
+            assertEquals("one merged drain resumes the gate once", 1, log.count("duplex.resume"))
+            assertEquals(
+                "a merged drain is not a superseded release",
+                0,
+                log.reasons("duplex.hold").count { it == "superseded_release" },
+            )
+        } finally {
+            client.disconnect()
+            audio.stopPlayback()
+            audio.stopCapture()
+        }
+        awaitNoThreads("an audio thread to outlive the merged drain", CAPTURE_THREAD_NAMES + PLAYBACK_THREAD_NAME)
+    }
+
+    /** Counts the `duplex.*` NDJSON lines, which is how a merged drain shows up on a real device. */
+    private class DeviceLog : VoiceSessionLogger {
+        private val lines = java.util.concurrent.CopyOnWriteArrayList<Pair<String, Map<String, Any?>>>()
+
+        override fun log(kind: String, fields: Map<String, Any?>) {
+            lines += kind to fields
+        }
+
+        fun count(kind: String): Int = lines.count { it.first == kind }
+
+        fun reasons(kind: String): List<String> =
+            lines.filter { it.first == kind }.mapNotNull { it.second["reason"] as? String }
+    }
+
+    private fun audioDelta(base64: String): String =
+        """{"type":"response.output_audio.delta","delta":"$base64"}"""
+
+    /** Minimal socket so real server events can be replayed into the real client on the device. */
+    private class DeviceSocket : okhttp3.WebSocket {
+        lateinit var listener: okhttp3.WebSocketListener
+
+        fun deliver(text: String) {
+            listener.onMessage(this, text)
+        }
+
+        override fun request(): okhttp3.Request =
+            okhttp3.Request.Builder().url("https://example.com/").build()
+
+        override fun queueSize(): Long = 0
+
+        override fun send(text: String): Boolean = true
+
+        override fun send(bytes: okio.ByteString): Boolean = true
+
+        override fun close(code: Int, reason: String?): Boolean = true
+
+        override fun cancel() = Unit
+    }
+
     private fun tone(index: Int): String {
         val hertz = BASE_HZ + index * Hz_STEP
         val samples = FloatArray(CHUNK_SAMPLES) { sample ->
@@ -206,6 +345,12 @@ class MicHealthTest {
         const val CYCLES = 20
         const val HALF_DUPLEX_CYCLES = 3
         const val GATED_OBSERVE_MS = 400L
+
+        /** Long enough for reply #1's drain to be running when reply #2's audio arrives. */
+        const val DRAIN_OVERLAP_MS = 150L
+
+        /** Long enough for a stray second release to show up if one were emitted. */
+        const val SETTLE_MS = 400L
         const val BURSTS = 3
         const val CHUNKS_PER_BURST = 4
         const val CHUNK_MS = 100

@@ -4,9 +4,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
- * Fake [AudioEngine] for half duplex. It records what the client asked of the audio path and lets a test
- * drive a capture callback by hand, so "did this PCM leave the app" stays an observable of the client
- * rather than something the test infers from a private flag.
+ * Fake [AudioEngine] that models the one thing the real one gets wrong in tests: the sink.
+ *
+ * [AudioStreamManager] keeps a single `AudioTrack` per playback session, so replies queued back to back
+ * share it and leave it in one release. A fake that fires a release whenever a test asks hid that: it
+ * let every reply look like its own sink, so a merged drain never appeared in a test. Here a release
+ * needs audio in the sink and closes that sink, so a test cannot invent a release the real engine would
+ * never emit, and cannot fake two drains for one batch of audio.
  */
 internal class GatedAudio : AudioEngine {
     /** Every `startCapture`/`stopCapture` call, in order, so a test can count record opens. */
@@ -18,6 +22,13 @@ internal class GatedAudio : AudioEngine {
 
     @Volatile
     var playbackActive = false
+
+    /** Replies' audio waiting in the current sink, cleared only by a drain. */
+    private var queued = 0
+
+    /** Releases the engine actually emitted, which is at most one per drained sink. */
+    var releases = 0
+        private set
 
     override val audioLevel: StateFlow<Float> = level
     override var onPlaybackIdle: (() -> Unit)? = null
@@ -50,12 +61,17 @@ internal class GatedAudio : AudioEngine {
     override fun stopPlayback() {
         calls += "stopPlayback"
         playbackActive = false
+        queued = 0
     }
 
-    override fun playAudio(base64Audio: String): Boolean = true
+    override fun playAudio(base64Audio: String): Boolean {
+        queued += 1
+        return true
+    }
 
     override fun interruptPlayback() {
         playbackActive = false
+        queued = 0
     }
 
     override fun openPlayback() = Unit
@@ -70,8 +86,14 @@ internal class GatedAudio : AudioEngine {
         callback(sample)
     }
 
-    /** What the engine does once `AudioTrack` has drained, stopped and been released. */
-    fun releasePlayback() {
+    /**
+     * The sink drains, stops and is released, which is the one release that covers every reply queued
+     * into it. Refuses when nothing is queued, because the engine has no sink to release then.
+     */
+    fun drainSink() {
+        check(queued > 0) { "no queued audio: the engine has no sink to release" }
+        queued = 0
+        releases += 1
         onPlaybackIdle?.invoke()
         onPlaybackReleased?.invoke()
     }
