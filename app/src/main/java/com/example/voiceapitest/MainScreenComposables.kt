@@ -69,6 +69,7 @@ data class MainScreenData(
     val transcript: String,
     val userTranscript: String,
     val micHealth: MicHealthState = MicHealthState.Idle,
+    val halfDuplex: Boolean = false,
 )
 
 private data class StudioTab(
@@ -95,6 +96,7 @@ fun MainScreen(
     onSpeakChange: (Boolean) -> Unit,
     onDumpClick: () -> Unit,
     onNavGraphReady: () -> Unit = {},
+    onHalfDuplexChange: (Boolean) -> Unit = {},
 ) {
     val container = LocalWindowInfo.current.containerSize
     val mode = with(LocalDensity.current) {
@@ -120,6 +122,7 @@ fun MainScreen(
                 onSpeakChange = onSpeakChange,
                 onDumpClick = onDumpClick,
                 onNavGraphReady = onNavGraphReady,
+                onHalfDuplexChange = onHalfDuplexChange,
             )
             StudioSplitLayoutMode.SideBySide -> SideBySideStudioSplit(
                 data = data,
@@ -128,6 +131,7 @@ fun MainScreen(
                 onSpeakChange = onSpeakChange,
                 onDumpClick = onDumpClick,
                 onNavGraphReady = onNavGraphReady,
+                onHalfDuplexChange = onHalfDuplexChange,
             )
         }
     }
@@ -149,6 +153,7 @@ private fun ColumnScope.VerticalStudioSplit(
     onSpeakChange: (Boolean) -> Unit,
     onDumpClick: () -> Unit,
     onNavGraphReady: () -> Unit,
+    onHalfDuplexChange: (Boolean) -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -168,6 +173,7 @@ private fun ColumnScope.VerticalStudioSplit(
                 data = data,
                 onConnectChange = onConnectChange,
                 onSpeakChange = onSpeakChange,
+                onHalfDuplexChange = onHalfDuplexChange,
             )
         }
     }
@@ -181,6 +187,7 @@ private fun ColumnScope.SideBySideStudioSplit(
     onSpeakChange: (Boolean) -> Unit,
     onDumpClick: () -> Unit,
     onNavGraphReady: () -> Unit,
+    onHalfDuplexChange: (Boolean) -> Unit,
 ) {
     Row(
         modifier = Modifier
@@ -200,6 +207,7 @@ private fun ColumnScope.SideBySideStudioSplit(
                 data = data,
                 onConnectChange = onConnectChange,
                 onSpeakChange = onSpeakChange,
+                onHalfDuplexChange = onHalfDuplexChange,
             )
         }
     }
@@ -350,6 +358,7 @@ private fun VoiceInspectorPane(
     data: MainScreenData,
     onConnectChange: (Boolean) -> Unit,
     onSpeakChange: (Boolean) -> Unit,
+    onHalfDuplexChange: (Boolean) -> Unit,
 ) {
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -361,6 +370,7 @@ private fun VoiceInspectorPane(
             data = data,
             onConnectChange = onConnectChange,
             onSpeakChange = onSpeakChange,
+            onHalfDuplexChange = onHalfDuplexChange,
         )
     }
 }
@@ -370,6 +380,7 @@ private fun VoiceInspector(
     data: MainScreenData,
     onConnectChange: (Boolean) -> Unit,
     onSpeakChange: (Boolean) -> Unit,
+    onHalfDuplexChange: (Boolean) -> Unit,
 ) {
     val live = inspectorLiveState(
         isConnected = data.isConnected,
@@ -395,6 +406,10 @@ private fun VoiceInspector(
             data = data,
             onConnectChange = onConnectChange,
             onSpeakChange = onSpeakChange,
+        )
+        DuplexModeToggle(
+            halfDuplex = data.halfDuplex,
+            onChange = onHalfDuplexChange,
         )
         SegmentedAudioMeter(level = data.audioLevel, live = live)
         inspectorStatusDisplay(live, statusLine)?.let { display ->
@@ -460,6 +475,7 @@ private fun MicStatusChip(state: MicHealthState) {
         MicHealthState.Silent -> scheme.tertiary
         MicHealthState.Silenced -> scheme.secondary
         MicHealthState.Suspended -> scheme.secondary
+        MicHealthState.Paused -> scheme.secondary
         MicHealthState.FocusLost -> scheme.error
         MicHealthState.Error -> scheme.error
         MicHealthState.Idle -> scheme.onSurfaceVariant
@@ -539,6 +555,84 @@ private fun InspectorControls(
             pill = mic,
             modifier = Modifier.weight(1f),
             onClick = { onSpeakChange(!data.isSpeakActive) },
+        )
+    }
+}
+
+@Composable
+private fun DuplexModeToggle(halfDuplex: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = "Duplex",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+        )
+        Surface(
+            modifier = Modifier.weight(1f),
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceContainerLowest,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        ) {
+            Row(
+                modifier = Modifier.padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                DuplexModeOption(
+                    label = "Half",
+                    selected = halfDuplex,
+                    modifier = Modifier.weight(1f),
+                    onClick = { if (!halfDuplex) onChange(true) },
+                )
+                DuplexModeOption(
+                    label = "Full",
+                    selected = !halfDuplex,
+                    modifier = Modifier.weight(1f),
+                    onClick = { if (halfDuplex) onChange(false) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DuplexModeOption(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val background = if (selected) {
+        MaterialTheme.colorScheme.primaryContainer
+    } else {
+        Color.Transparent
+    }
+    val content = if (selected) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = CircleShape,
+        color = background,
+        contentColor = content,
+    ) {
+        Text(
+            text = label,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 5.dp),
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.labelSmall,
+            color = content,
         )
     }
 }

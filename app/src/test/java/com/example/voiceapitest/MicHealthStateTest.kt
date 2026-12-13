@@ -1,6 +1,7 @@
 package com.example.voiceapitest
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -22,6 +23,7 @@ class MicHealthStateTest {
                 "Mic: Silent",
                 "Mic: Silenced",
                 "Mic: Suspended",
+                "Mic: Paused",
                 "Mic: Focus lost",
                 "Mic: Error",
             ),
@@ -33,6 +35,7 @@ class MicHealthStateTest {
     fun onlyActionableStatesCarryAHint() {
         assertEquals("All-zero PCM - check the host/emulator mic", micStatusHint(MicHealthState.Silent))
         assertTrue(micStatusHint(MicHealthState.Suspended)!!.contains("resumes"))
+        assertTrue(micStatusHint(MicHealthState.Paused)!!.contains("Grok speaks"))
         assertTrue(micStatusHint(MicHealthState.FocusLost)!!.contains("Another app"))
         assertTrue(micStatusHint(MicHealthState.Error)!!.contains("Unmute"))
         assertNull(micStatusHint(MicHealthState.Active))
@@ -208,6 +211,42 @@ class MicHealthStateTest {
         )
         assertEquals(null, next)
         assertEquals(MicHealthState.Active, monitor.state.value)
+    }
+
+    @Test
+    fun aHalfDuplexPauseIsReportedAsPausedRatherThanMutedOrSilent() {
+        val monitor = monitor()
+        monitor.setConnected(true)
+        monitor.setConditions(MicCaptureConditions(active = true))
+        assertEquals(MicHealthState.Active, monitor.state.value)
+
+        monitor.setPaused(true)
+        monitor.setConditions(MicCaptureConditions(active = false))
+        assertEquals(MicHealthState.Paused, monitor.state.value)
+
+        monitor.setConditions(MicCaptureConditions(active = true))
+        assertEquals(MicHealthState.Active, monitor.state.value)
+    }
+
+    @Test
+    fun aMuteDuringAPlaybackPauseKeepsShowingMuted() {
+        val monitor = monitor()
+        monitor.setConnected(true)
+        monitor.setPaused(true)
+        monitor.setMuted(true)
+
+        assertEquals(MicHealthState.Muted, monitor.state.value)
+    }
+
+    @Test
+    fun aPausedCaptureNeverReportsSilence() {
+        val monitor = monitor()
+        monitor.setConnected(true)
+        monitor.setPaused(true)
+        monitor.setConditions(MicCaptureConditions(active = false, silent = true))
+
+        assertEquals(MicHealthState.Paused, monitor.state.value)
+        assertFalse(micStatusHint(MicHealthState.Paused)!!.contains("All-zero"))
     }
 
     private fun monitor(): MicHealthMonitor = MicHealthMonitor()

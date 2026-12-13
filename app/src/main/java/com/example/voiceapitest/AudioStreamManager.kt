@@ -44,6 +44,24 @@ internal interface AudioEngine {
 
     var onPlaybackIdle: (() -> Unit)?
 
+    /**
+     * Invoked once the sink has drained, stopped and released. Half duplex resumes capture from here
+     * and nowhere earlier: the last `audio.delta` arrives long before its audio has been heard.
+     */
+    var onPlaybackReleased: (() -> Unit)?
+        get() = null
+        set(_) {
+        }
+
+    /**
+     * Half duplex never lets capture and playback be open at the same time. Capture-free engines ignore
+     * it; the default keeps every fake on full duplex.
+     */
+    var halfDuplex: Boolean
+        get() = false
+        set(_) {
+        }
+
     /** Invoked once the capture path gives up on the microphone and stops for good. */
     var onCaptureFailed: (() -> Unit)?
         get() = null
@@ -75,6 +93,12 @@ internal interface AudioEngine {
     fun interruptPlayback()
 
     fun openPlayback()
+
+    /**
+     * The reply is over, so the sink may drain once its queue empties. Half duplex uses this to stop
+     * waiting for deltas that will never come; an engine without that wait ignores it.
+     */
+    fun finishPlayback() = Unit
 
     fun playbackUnderrunCount(): Int = 0
 }
@@ -141,6 +165,14 @@ internal class AudioStreamManager internal constructor(
 
     override var onPlaybackIdle: (() -> Unit)? = null
 
+    override var onPlaybackReleased: (() -> Unit)? = null
+
+    @Volatile
+    override var halfDuplex: Boolean = false
+
+    @Volatile
+    private var playbackFramesWritten = 0L
+
     override var onCaptureFailed: (() -> Unit)? = null
 
     override val audioLevel: MutableStateFlow<Float> = MutableStateFlow(0f)
@@ -162,6 +194,7 @@ internal class AudioStreamManager internal constructor(
     private var micOpen = false
     private var micCloseReason = MIC_REASON_LOOP_EXIT
     private var notifyingIdle = false
+    private var notifyingReleased = false
 
     /** Starts capture, reporting why it failed so the UI never blames the permission by default. */
     override fun startCapture(onAudioData: (String) -> Unit): MicStartResult {
@@ -268,6 +301,10 @@ internal class AudioStreamManager internal constructor(
 
     override fun openPlayback() {
         pipeline.openPlayback()
+    }
+
+    override fun finishPlayback() {
+        pipeline.requestPlaybackFinish()
     }
 
     override fun playAudio(base64Audio: String): Boolean {
@@ -697,9 +734,13 @@ internal class AudioStreamManager internal constructor(
 
     private fun playLoop(epoch: Int) {
         var outcome = PlaybackStep.Continue
+        playbackFramesWritten = 0L
+        // Reset on every write, so the deadline only ever bounds "nothing new arrived".
+        var idleDeadline = 0L
         try {
             do {
                 var failed = false
+                var wrote = false
                 while (true) {
                     val claimed = pipeline.pollPlayback(epoch) ?: break
                     val track = ensureTrack(epoch) ?: break
@@ -707,7 +748,16 @@ internal class AudioStreamManager internal constructor(
                         stale = { pipeline.isPlaybackStale(claimed.generation) },
                         write = {
                             try {
-                                track.write(claimed.samples, 0, claimed.samples.size, AudioTrack.WRITE_BLOCKING)
+                                val written = track.write(
+                                    claimed.samples,
+                                    0,
+                                    claimed.samples.size,
+                                    AudioTrack.WRITE_BLOCKING,
+                                )
+                                if (written > 0) {
+                                    playbackFramesWritten += written
+                                    wrote = true
+                                }
                             } catch (error: IllegalStateException) {
                                 Log.w(LOG_TAG, "AudioTrack.write failed type=${error.javaClass.simpleName}")
                                 failed = true
@@ -717,16 +767,63 @@ internal class AudioStreamManager internal constructor(
                     )
                     if (failed) break
                 }
-                outcome = if (failed) PlaybackStep.Stopped else pipeline.continuePlayback(epoch)
-            } while (outcome == PlaybackStep.Continue)
+                outcome = when {
+                    failed -> PlaybackStep.Stopped
+                    !halfDuplex -> pipeline.continuePlayback(epoch)
+                    else -> {
+                        if (wrote || idleDeadline == 0L) idleDeadline = clock() + idleWaitMs(epoch)
+                        pipeline.awaitPlayback(epoch, PLAYBACK_IDLE_POLL_MS, idleDeadline, clock)
+                    }
+                }
+                if (outcome == PlaybackStep.Drain) {
+                    drainSink(epoch)
+                    idleDeadline = 0L
+                    outcome = pipeline.continuePlayback(epoch)
+                }
+            } while (outcome == PlaybackStep.Continue || outcome == PlaybackStep.Drain)
         } finally {
-            if (outcome == PlaybackStep.Stopped) {
-                releaseTrack(pipeline.finishStopPlayback(epoch) ?: pipeline.abandonPlayback(epoch))
+            val retired = when (outcome) {
+                PlaybackStep.Stopped ->
+                    pipeline.finishStopPlayback(epoch) ?: pipeline.abandonPlayback(epoch)
+                PlaybackStep.Idle -> if (halfDuplex) pipeline.takeIdlePlaybackDevice() else null
+                else -> null
             }
+            releaseTrack(retired)
             if (outcome == PlaybackStep.Idle || outcome == PlaybackStep.Stopped) {
                 notifyIdle()
+                notifyReleased()
             }
         }
+    }
+
+    private fun idleWaitMs(epoch: Int): Long {
+        val track = pipeline.playbackDevice(epoch)
+        val bufferedMs = if (track == null) 0L else (remainingPlaybackFrames(track) * 1_000L) / SAMPLE_RATE
+        return bufferedMs + PLAYBACK_IDLE_GRACE_MS
+    }
+
+    /**
+     * Plays the tail that is still inside the sink out loud before it is released, which is what makes
+     * [onPlaybackReleased] mean "the assistant finished speaking" instead of "the last delta arrived".
+     * Deltas for a full reply arrive in a few hundred milliseconds while their audio takes seconds, so
+     * releasing on the queue draining would cut the reply and reopen the microphone into a live sink.
+     */
+    private fun drainSink(epoch: Int) {
+        val track = pipeline.playbackDevice(epoch) ?: return
+        val bufferedMs = (remainingPlaybackFrames(track) * 1_000L) / SAMPLE_RATE
+        val deadline = clock() + bufferedMs + DRAIN_GRACE_MS
+        while (pipeline.isPlaybackDraining(epoch)) {
+            val live = pipeline.playbackDevice(epoch) ?: return
+            if (remainingPlaybackFrames(live) <= 0) return
+            if (clock() > deadline || !sleeper(DRAIN_POLL_MS)) return
+        }
+    }
+
+    /** Frames the sink still holds, from the frames written minus the head position it has played. */
+    private fun remainingPlaybackFrames(track: AudioTrack): Long = try {
+        playbackFramesWritten - (track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL)
+    } catch (_: IllegalStateException) {
+        0L
     }
 
     private fun notifyIdle() {
@@ -736,6 +833,16 @@ internal class AudioStreamManager internal constructor(
             onPlaybackIdle?.invoke()
         } finally {
             notifyingIdle = false
+        }
+    }
+
+    private fun notifyReleased() {
+        if (notifyingReleased) return
+        notifyingReleased = true
+        try {
+            onPlaybackReleased?.invoke()
+        } finally {
+            notifyingReleased = false
         }
     }
 
@@ -845,6 +952,13 @@ internal class AudioStreamManager internal constructor(
         /** Backoff between capture restarts; three attempts cover roughly 1.5 s of a dead source. */
         internal val RESTART_DELAYS_MS = longArrayOf(150L, 400L, 1_000L)
         internal const val MAX_RESTART_ATTEMPTS = 3
+
+        private const val DRAIN_POLL_MS = 10L
+        private const val PLAYBACK_IDLE_POLL_MS = 50L
+        private const val DRAIN_GRACE_MS = 1_500L
+
+        /** Silence long enough that a reply with more deltas coming is still waited for. */
+        private const val PLAYBACK_IDLE_GRACE_MS = 4_000L
 
         private const val RESTART_REASON_READ_ERROR = "read_error"
         private const val RESTART_REASON_STALL = "stall"

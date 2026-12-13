@@ -34,6 +34,7 @@ class VoiceApiClient internal constructor(
     silenceWatcher: (Int) -> RecordingSilenceWatcher = { RecordingSilenceWatcher.None },
     connectDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val credentialDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val emulatorDetector: () -> Boolean = ::isAndroidEmulator,
 ) {
     private val audioManager = audio ?: AudioStreamManager(
         voiceLog = voiceLog,
@@ -58,8 +59,15 @@ class VoiceApiClient internal constructor(
 
     val micHealthState: StateFlow<MicHealthState> = micHealth.state
 
+    private val mutableHalfDuplex = MutableStateFlow(emulatorDetector())
+
+    /** True while capture waits for the assistant to finish speaking. Defaults on for an emulator. */
+    val halfDuplexMode: StateFlow<Boolean> = mutableHalfDuplex
+
     init {
         audioManager.onPlaybackIdle = { audioFocus.onSignal(AudioFocusSignal.PlaybackEnded) }
+        audioManager.onPlaybackReleased = { onPlaybackReleased() }
+        audioManager.halfDuplex = mutableHalfDuplex.value
         micHealth.setConnected(false)
         audioManager.setMicConditionListener { conditions ->
             micHealth.setConditions(conditions)
@@ -116,6 +124,15 @@ class VoiceApiClient internal constructor(
     @Volatile
     private var greetingSent = false
 
+    @Volatile
+    private var duplexPaused = false
+
+    @Volatile
+    private var replyPending = false
+
+    @Volatile
+    private var replyHasAudio = false
+
     /**
      * Set when a transient focus loss paused a capture the user still wants. Cleared by an explicit
      * mute, by a disconnect and by the resume itself, so a later `AUDIOFOCUS_GAIN` can never switch a
@@ -165,11 +182,125 @@ class VoiceApiClient internal constructor(
         micIntent = MicIntent.Listen
         resumeAfterFocus = false
         focusState = FocusState.None
+        replyPending = false
+        replyHasAudio = false
+        duplexPaused = false
         _lastTool.value = ""
         Log.i(LOG_TAG, "connect")
         micHealth.reset()
         voiceLog.start(SAMPLE_RATE)
         credentialConnect.connect()
+    }
+
+    /**
+     * Switches between half and full duplex at runtime. Turning half duplex on while a reply plays
+     * closes the microphone at once, so the sink and the record are never open together even for a
+     * frame; turning it off reopens a capture the user still wants.
+     */
+    fun setHalfDuplexMode(enabled: Boolean) {
+        if (mutableHalfDuplex.value == enabled) return
+        mutableHalfDuplex.value = enabled
+        audioManager.halfDuplex = enabled
+        voiceLog.log(
+            "duplex.change",
+            mapOf("mode" to duplexModeName(enabled), "reply_pending" to replyPending),
+        )
+        Log.i(LOG_TAG, "duplex mode=${duplexModeName(enabled)}")
+        if (!enabled) {
+            resumeCaptureAfterHalfDuplex(DUPLEX_REASON_MODE_DISABLED, needsHalfDuplex = false)
+        } else if (audioManager.isPlaybackActive() || replyPending) {
+            pauseCaptureForHalfDuplex(DUPLEX_REASON_MODE_ENABLED)
+        }
+    }
+
+    private fun duplexModeName(enabled: Boolean): String = if (enabled) "half" else "full"
+
+    /**
+     * Closes the capture before a reply's audio reaches the sink. The emulator's TinyALSA backend
+     * answers a record opened while `TinyalsaSink` is live with `pcm_prepare failed ... isOut=0`, and
+     * that record then delivers exact zeros, so the close has to happen before playback starts rather
+     * than when the first delta lands.
+     */
+    private fun pauseCaptureForHalfDuplex(reason: String) {
+        if (!mutableHalfDuplex.value || duplexPaused) return
+        duplexPaused = true
+        micHealth.setPaused(true)
+        val wasCapturing = audioManager.isCapturing()
+        if (wasCapturing) audioManager.stopCapture()
+        voiceLog.log(
+            "duplex.pause",
+            mapOf(
+                "reason" to reason,
+                "capture_was_open" to wasCapturing,
+                "intent" to micIntentName(micIntent),
+            ),
+        )
+        _isSpeakActive.value = false
+        publishStatus(HALF_DUPLEX_PAUSED_STATUS)
+        audioFocus.onSignal(AudioFocusSignal.CaptureStopped)
+    }
+
+    /**
+     * Reopens the capture once the sink has drained, stopped and released. Everything that would make
+     * a reopen wrong is re-checked here rather than at the moment the reply started: the user may have
+     * muted, muted and unmuted, disconnected or hit a focus loss while the reply played.
+     */
+    private fun resumeCaptureAfterHalfDuplex(reason: String, needsHalfDuplex: Boolean = true) {        if (!duplexPaused) return
+        duplexPaused = false
+        micHealth.setPaused(false)
+        val wanted = (!needsHalfDuplex || mutableHalfDuplex.value) &&
+            micIntent == MicIntent.Listen &&
+            isConnected.value &&
+            focusState == FocusState.None &&
+            !audioManager.isCapturing()
+        voiceLog.log(
+            "duplex.resume",
+            mapOf(
+                "reason" to reason,
+                "wanted" to wanted,
+                "intent" to micIntentName(micIntent),
+                "focus" to focusStateName(),
+            ),
+        )
+        if (wanted) openMicrophone()
+    }
+
+    private fun onPlaybackReleased() {
+        replyPending = false
+        replyHasAudio = false
+        if (!mutableHalfDuplex.value) return
+        resumeCaptureAfterHalfDuplex(DUPLEX_REASON_PLAYBACK_RELEASED)
+    }
+
+    /** Marks the start of a reply and closes the capture before its audio reaches the sink. */
+    private fun beginReply(reason: String) {
+        replyPending = true
+        replyHasAudio = false
+        pauseCaptureForHalfDuplex(reason)
+    }
+
+    /**
+     * A reply that never carried audio still ends, and half duplex has to reopen the microphone then
+     * too, or one text-only reply would leave the session without a microphone until the next mute.
+     */
+    private fun onReplyFinishedWithoutAudio() {
+        if (replyHasAudio) return
+        replyPending = false
+        if (mutableHalfDuplex.value) resumeCaptureAfterHalfDuplex(DUPLEX_REASON_REPLY_WITHOUT_AUDIO)
+    }
+
+    /** True while a half-duplex reply owns the audio path, so opening the microphone has to wait. */
+    private fun replyBlocksCapture(): Boolean = mutableHalfDuplex.value && replyPending
+
+    private fun micIntentName(intent: MicIntent): String = when (intent) {
+        MicIntent.Listen -> "listen"
+        MicIntent.Muted -> "muted"
+    }
+
+    private fun focusStateName(): String = when (focusState) {
+        FocusState.None -> "none"
+        FocusState.Suspended -> "suspended"
+        FocusState.Lost -> "lost"
     }
 
     private fun openSocket(authorizationHeader: String) {
@@ -293,16 +424,18 @@ class VoiceApiClient internal constructor(
                 _isConnected.value = true
                 micHealth.setConnected(true)
                 publishStatus("Connected")
+                val target = socket ?: webSocket
+                val greetingDue = !greetingSent && target != null && isCurrent(target)
+                if (greetingDue) {
+                    beginReply(DUPLEX_REASON_GREETING)
+                }
                 ensureListening()
-                if (!greetingSent) {
-                    val target = socket ?: webSocket
-                    if (target != null && isCurrent(target)) {
-                        greetingSent = true
-                        sendClient(
-                            target,
-                            ClientEvent.ResponseCreate(instructions = GREETING_INSTRUCTIONS),
-                        )
-                    }
+                if (greetingDue) {
+                    greetingSent = true
+                    sendClient(
+                        target,
+                        ClientEvent.ResponseCreate(instructions = GREETING_INSTRUCTIONS),
+                    )
                 }
             }
             ServerEvent.SpeechStarted -> {
@@ -328,6 +461,7 @@ class VoiceApiClient internal constructor(
             ServerEvent.ResponseCreated -> {
                 logEvent(event.type, messageChars)
                 voiceLog.markResponseCreated(audioManager.playbackUnderrunCount())
+                beginReply(DUPLEX_REASON_RESPONSE_CREATED)
                 audioManager.openPlayback()
             }
             is ServerEvent.ResponseAudioDelta -> {
@@ -336,6 +470,7 @@ class VoiceApiClient internal constructor(
                         decodedBase64Length(event.delta),
                         audioManager.playbackUnderrunCount(),
                     )
+                    replyHasAudio = true
                     if (audioManager.playAudio(event.delta)) {
                         audioFocus.onSignal(AudioFocusSignal.PlaybackStarted)
                     }
@@ -390,6 +525,10 @@ class VoiceApiClient internal constructor(
                 if (event.type == "response.done") {
                     voiceLog.finishOutput(audioManager.playbackUnderrunCount())
                     toolCallBatch.onResponseDone()
+                    audioManager.finishPlayback()
+                    // A reply whose audio already plays resumes on release instead, which is the only
+                    // signal that its tail has really been heard.
+                    if (!audioManager.isPlaybackActive()) onReplyFinishedWithoutAudio()
                 }
             }
         }
@@ -423,8 +562,12 @@ class VoiceApiClient internal constructor(
         if (focusState == FocusState.Lost) return
         focusState = FocusState.Suspended
         // The user's intent decides whether this is a pause or a mute: only a session that is really
-        // listening is suspended, and only that session resumes on gain.
-        val wantsMicrophone = _isSpeakActive.value && micIntent == MicIntent.Listen && isConnected.value
+        // listening is suspended, and only that session resumes on gain. A half-duplex pause is the
+        // app's own doing, so it never counts as a suspension the user has to see.
+        duplexPaused = false
+        micHealth.setPaused(false)
+        val wantsMicrophone = micIntent == MicIntent.Listen && isConnected.value &&
+            (_isSpeakActive.value || replyPending)
         resumeAfterFocus = wantsMicrophone
         micHealth.setSuspended(wantsMicrophone)
         // Registered before the audio is interrupted: stopping playback makes the engine report
@@ -447,6 +590,7 @@ class VoiceApiClient internal constructor(
         if (!resume) return
         if (!isConnected.value || micIntent != MicIntent.Listen) return
         if (audioManager.isCapturing()) return
+        if (replyBlocksCapture()) return
         openMicrophone()
     }
 
@@ -460,6 +604,10 @@ class VoiceApiClient internal constructor(
         focusState = FocusState.Lost
         resumeAfterFocus = false
         micHealth.setSuspended(false)
+        micHealth.setPaused(false)
+        duplexPaused = false
+        replyPending = false
+        replyHasAudio = false
         micHealth.setFocusLost(true)
         val underruns = interruptAudioForFocus()
         micIntent = MicIntent.Muted
@@ -541,6 +689,10 @@ class VoiceApiClient internal constructor(
         toolCallBatch.reset()
         resumeAfterFocus = false
         focusState = FocusState.None
+        replyPending = false
+        replyHasAudio = false
+        duplexPaused = false
+        micHealth.setPaused(false)
         audioManager.stopCapture()
         val underruns = audioManager.playbackUnderrunCount()
         audioManager.stopPlayback()
@@ -578,6 +730,10 @@ class VoiceApiClient internal constructor(
         // `isSpeakActive` alone is not enough: a focus suspension leaves it true while capture is
         // stopped, so returning here would strand the session and lose the auto-resume.
         if (_isSpeakActive.value && audioManager.isCapturing()) return
+        if (replyBlocksCapture()) {
+            voiceLog.log("duplex.defer", mapOf("reason" to DUPLEX_REASON_UNMUTE_DURING_REPLY))
+            return
+        }
         openMicrophone()
     }
 
@@ -617,6 +773,7 @@ class VoiceApiClient internal constructor(
         // A session update that lands during a focus suspension must not take the microphone back from
         // the app that currently owns the audio; AUDIOFOCUS_GAIN resumes capture instead.
         if (focusState == FocusState.Suspended) return
+        if (replyBlocksCapture()) return
         openMicrophone()
     }
 
@@ -720,6 +877,14 @@ class VoiceApiClient internal constructor(
         private const val MIC_FAILED_STATUS = "Microphone stopped"
         private const val FOCUS_SUSPENDED_STATUS = "Mic paused by another app"
         private const val FOCUS_LOST_STATUS = "Audio focus taken"
+        internal const val HALF_DUPLEX_PAUSED_STATUS = "Mic paused - Grok is speaking"
+        internal const val DUPLEX_REASON_GREETING = "greeting"
+        internal const val DUPLEX_REASON_RESPONSE_CREATED = "response_created"
+        internal const val DUPLEX_REASON_PLAYBACK_RELEASED = "half_duplex_playback"
+        internal const val DUPLEX_REASON_REPLY_WITHOUT_AUDIO = "reply_without_audio"
+        internal const val DUPLEX_REASON_MODE_ENABLED = "mode_enabled"
+        internal const val DUPLEX_REASON_MODE_DISABLED = "mode_disabled"
+        internal const val DUPLEX_REASON_UNMUTE_DURING_REPLY = "unmute_during_reply"
         private const val GREETING_INSTRUCTIONS =
             "Begrüße den Nutzer einmal in einem kurzen, natürlichen deutschen Satz als Sprachassistent im Auto. " +
                 "Erwähne kurz, dass du Bildschirme wechseln oder den aktuellen Bildschirm analysieren kannst. " +

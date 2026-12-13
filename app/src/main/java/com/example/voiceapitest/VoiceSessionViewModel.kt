@@ -78,6 +78,9 @@ class VoiceSessionViewModel @JvmOverloads constructor(
     val micHealth: StateFlow<MicHealthState>
         get() = client.micHealthState
 
+    val halfDuplex: StateFlow<Boolean>
+        get() = client.halfDuplexMode
+
     val status: StateFlow<String>
         get() = client.status
 
@@ -97,6 +100,8 @@ class VoiceSessionViewModel @JvmOverloads constructor(
     fun startSpeak() = client.startSpeak()
 
     fun stopSpeak() = client.stopSpeak()
+
+    fun setHalfDuplex(enabled: Boolean) = client.setHalfDuplexMode(enabled)
 
     internal fun sendToolCallResponse(result: ToolResult) = client.sendToolCallResponse(result)
 

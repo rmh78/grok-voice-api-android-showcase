@@ -20,6 +20,9 @@ enum class MicHealthState(val label: String) {
 
     /** Transient focus loss: capture is paused and reopens by itself on `AUDIOFOCUS_GAIN`. */
     Suspended("Suspended"),
+
+    /** Half duplex: capture is intentionally closed while the assistant speaks, and reopens after. */
+    Paused("Paused"),
     FocusLost("Focus lost"),
     Error("Error"),
 }
@@ -34,6 +37,7 @@ internal fun micStatusHint(state: MicHealthState): String? = when (state) {
     MicHealthState.Silent -> "All-zero PCM - check the host/emulator mic"
     MicHealthState.Silenced -> "The system muted this capture session"
     MicHealthState.Suspended -> "Paused for audio focus - resumes automatically"
+    MicHealthState.Paused -> "Paused while Grok speaks - resumes after the reply"
     MicHealthState.FocusLost -> "Another app holds audio focus"
     MicHealthState.Error -> "Capture stopped - tap Unmute to retry"
     MicHealthState.Idle,
@@ -57,12 +61,14 @@ internal fun micHealthState(
     silenced: Boolean,
     silent: Boolean,
     error: Boolean,
+    paused: Boolean = false,
 ): MicHealthState = when {
     !connected -> MicHealthState.Idle
     error -> MicHealthState.Error
     focusLost -> MicHealthState.FocusLost
     muted -> MicHealthState.Muted
     suspended -> MicHealthState.Suspended
+    paused -> MicHealthState.Paused
     !captureActive -> MicHealthState.Muted
     silenced -> MicHealthState.Silenced
     silent -> MicHealthState.Silent
@@ -91,6 +97,7 @@ internal class MicHealthMonitor {
     private var muted = false
     private var focusLost = false
     private var suspended = false
+    private var paused = false
     private var conditions = MicCaptureConditions.Idle
     private var errorLatched = false
 
@@ -110,6 +117,8 @@ internal class MicHealthMonitor {
      */
     fun setSuspended(value: Boolean) = update { suspended = value }
 
+    fun setPaused(value: Boolean) = update { paused = value }
+
     /**
      * A capture error outlives the capture it killed, so the chip keeps showing [MicHealthState.Error]
      * until the next capture starts or the session ends.
@@ -117,6 +126,7 @@ internal class MicHealthMonitor {
     fun setConditions(value: MicCaptureConditions) = update {
         if (value.active && !conditions.active) errorLatched = false
         if (value.error) errorLatched = true
+        if (value.active) paused = false
         conditions = value
     }
 
@@ -130,6 +140,7 @@ internal class MicHealthMonitor {
         muted = false
         focusLost = false
         suspended = false
+        paused = false
         conditions = MicCaptureConditions.Idle
         errorLatched = false
     }
@@ -146,6 +157,7 @@ internal class MicHealthMonitor {
                 silenced = conditions.silenced,
                 silent = conditions.silent,
                 error = errorLatched || conditions.error,
+                paused = paused,
             )
         }
         if (mutableState.value != next) mutableState.value = next
