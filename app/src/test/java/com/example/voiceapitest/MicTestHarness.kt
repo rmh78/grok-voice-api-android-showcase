@@ -45,6 +45,9 @@ internal class RecordingVoiceLog : VoiceSessionLogger {
 
     fun outcomes(kind: String, name: String): List<String> =
         ofKind(kind).mapNotNull { string(it, name) }
+
+    /** The kind of the last `duplex.*` line, so a test can tell a resume from a hold. */
+    fun lastDuplexKind(): String? = recorded.lastOrNull { it.kind.startsWith("duplex.") }?.kind
 }
 
 /**

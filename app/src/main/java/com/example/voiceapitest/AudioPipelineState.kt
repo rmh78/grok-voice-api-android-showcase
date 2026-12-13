@@ -10,6 +10,9 @@ internal enum class PlaybackStep {
     Continue,
     Idle,
     Stopped,
+
+    /** The queue is empty and the reply is over, but the sink still holds audio nobody has heard. */
+    Drain,
 }
 
 internal class PlaybackChunk(
@@ -47,6 +50,7 @@ internal class AudioPipelineState<C, P> {
     private var playbackDevice: P? = null
     private var playbackThread: Thread? = null
     private val playbackQueue = ArrayDeque<FloatArray>()
+    private var finishRequested = false
 
     fun beginStartCapture(): Int? = synchronized(lock) {
         if (capturePhase != Phase.Idle) {
@@ -197,12 +201,14 @@ internal class AudioPipelineState<C, P> {
     fun interruptPlayback(): P? = synchronized(lock) {
         playbackGeneration += 1
         playbackQueue.clear()
+        finishRequested = false
         if (playbackPhase == Phase.Stopping) null else playbackDevice
     }
 
     fun openPlayback() {
         synchronized(lock) {
             acceptedGeneration = playbackGeneration
+            finishRequested = false
         }
     }
 
@@ -210,17 +216,33 @@ internal class AudioPipelineState<C, P> {
         generation != playbackGeneration
     }
 
+    /**
+     * The reply is over, so the sink may drain once its queue empties rather than being parked idle the
+     * moment the last delta was written.
+     */
+    fun requestPlaybackFinish(): Boolean = synchronized(lock) {
+        if (playbackPhase != Phase.Running) {
+            false
+        } else {
+            finishRequested = true
+            lock.notifyAll()
+            true
+        }
+    }
     fun enqueuePlayback(chunk: FloatArray): PlaybackEnqueue = synchronized(lock) {
         if (playbackGeneration != acceptedGeneration) {
             PlaybackEnqueue.Rejected
         } else when (playbackPhase) {
             Phase.Idle -> {
                 playbackPhase = Phase.Running
+                finishRequested = false
                 playbackQueue.add(chunk)
+                lock.notifyAll()
                 PlaybackEnqueue.Start(++playbackEpoch)
             }
             Phase.Running -> {
                 playbackQueue.add(chunk)
+                lock.notifyAll()
                 PlaybackEnqueue.Queued
             }
             Phase.Starting, Phase.Stopping -> PlaybackEnqueue.Rejected
@@ -275,6 +297,35 @@ internal class AudioPipelineState<C, P> {
         }
     }
 
+    /**
+     * Waits for more of a reply that is still arriving, and reports [PlaybackStep.Drain] once it is over
+     * so the sink can play out its tail before release. [deadlineMs] bounds the wait by wall clock, so a
+     * reply whose `response.done` never arrives still gives the microphone back.
+     */
+    fun awaitPlayback(epoch: Int, pollMs: Long, deadlineMs: Long, now: () -> Long): PlaybackStep =
+        synchronized(lock) { awaitPlaybackLocked(epoch, pollMs, deadlineMs, now) }
+
+    private fun awaitPlaybackLocked(epoch: Int, pollMs: Long, deadlineMs: Long, now: () -> Long): PlaybackStep {
+        while (true) {
+            if (playbackEpoch != epoch || playbackPhase != Phase.Running) return PlaybackStep.Stopped
+            if (playbackQueue.isNotEmpty()) return PlaybackStep.Continue
+            if (finishRequested || now() >= deadlineMs) {
+                finishRequested = false
+                return PlaybackStep.Drain
+            }
+            try {
+                lock.wait(pollMs)
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return PlaybackStep.Stopped
+            }
+        }
+    }
+
+    fun isPlaybackDraining(epoch: Int): Boolean = synchronized(lock) {
+        playbackPhase == Phase.Running && playbackEpoch == epoch
+    }
+
     fun beginStopPlayback(): PlaybackStop? = synchronized(lock) {
         when (playbackPhase) {
             Phase.Idle, Phase.Starting -> null
@@ -285,6 +336,7 @@ internal class AudioPipelineState<C, P> {
             Phase.Running -> {
                 playbackPhase = Phase.Stopping
                 playbackQueue.clear()
+                finishRequested = false
                 PlaybackStop(playbackEpoch, playbackThread)
             }
         }
@@ -310,6 +362,7 @@ internal class AudioPipelineState<C, P> {
             playbackPhase = Phase.Idle
             playbackThread = null
             playbackQueue.clear()
+            finishRequested = false
             val device = playbackDevice
             playbackDevice = null
             lock.notifyAll()
@@ -321,6 +374,7 @@ internal class AudioPipelineState<C, P> {
         if (playbackPhase != Phase.Idle) {
             null
         } else {
+            finishRequested = false
             val device = playbackDevice
             playbackDevice = null
             device

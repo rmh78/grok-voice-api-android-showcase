@@ -91,6 +91,7 @@ class MainActivity : ComponentActivity() {
                 val transcript by voiceSession.transcript.collectAsState()
                 val userTranscript by voiceSession.userTranscript.collectAsState()
                 val micHealth by voiceSession.micHealth.collectAsState()
+                val halfDuplex by voiceSession.halfDuplex.collectAsState()
 
                 MainScreen(
                     data = MainScreenData(
@@ -103,11 +104,13 @@ class MainActivity : ComponentActivity() {
                         transcript = transcript,
                         userTranscript = userTranscript,
                         micHealth = micHealth,
+                        halfDuplex = halfDuplex,
                     ),
                     navController = navController,
                     onConnectChange = ::onConnectChange,
                     onSpeakChange = ::onSpeakChange,
-                    onDumpClick = { triggerDump("nav_host") }
+                    onDumpClick = { triggerDump("nav_host") },
+                    onHalfDuplexChange = voiceSession::setHalfDuplex,
                 )
             }
         }
