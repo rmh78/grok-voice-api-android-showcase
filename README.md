@@ -236,6 +236,23 @@ read `XAI_API_KEY`.
 ./gradlew connectedDebugAndroidTest
 ```
 
+That run also includes `MicHealthTest`, which drives the real `AudioStreamManager`, `AudioRecord` and
+`AudioTrack` with no API key and no network: 20 rapid stop/start capture cycles, then full-duplex
+capture while PCM playback bursts run. On macOS prefer an **Android API 37.2 arm64-v8a** AVD
+(`system-images;android-37.2;google_apis_ps16k;arm64-v8a`) for emulator audio stability. The older
+API 36 images on this Mac hit the `virtio-snd` capture bugs (Google issues 355605688 and 397895866),
+so run the audio tests on 37.2.
+
+```
+sdkmanager "system-images;android-37.2;google_apis_ps16k;arm64-v8a"
+avdmanager create avd -n voice37 -k "system-images;android-37.2;google_apis_ps16k;arm64-v8a" -d pixel_6
+emulator -avd voice37 &
+adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 1; done'
+./gradlew connectedDebugAndroidTest
+```
+
+The test grants `RECORD_AUDIO` through `GrantPermissionRule`, so a fresh AVD needs no manual setup.
+
 ## Credentials
 
 A debug build reads `XAI_API_KEY` from `local.properties`. If that property is missing or blank, the
