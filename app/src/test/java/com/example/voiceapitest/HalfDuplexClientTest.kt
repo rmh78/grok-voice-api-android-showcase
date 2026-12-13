@@ -104,6 +104,7 @@ class HalfDuplexLifecycleTest {
         assertEquals(MicHealthState.Paused, session.client.micHealthState.value)
         assertEquals("switching mode must not reopen the record", 1, session.audio.opens)
 
+        session.socket.deliver("""{"type":"response.done"}""")
         session.audio.playbackActive = false
         session.audio.releasePlayback()
 
@@ -162,13 +163,16 @@ class HalfDuplexLifecycleTest {
 
         // The greeting opens the record once, and gates it while it speaks.
         assertEquals(1, session.audio.opens)
-        assertTrue(session.audio.inputGated)
-        session.audio.captureChunk()
-        assertEquals("a gated reply must send no PCM", 0, session.socket.appends())
 
         session.socket.deliver("""{"type":"response.created"}""")
         session.socket.deliver(AUDIO_DELTA)
         session.audio.playbackActive = true
+        assertTrue("a reply engages the gate", session.audio.inputGated)
+        session.audio.captureChunk()
+        assertEquals("a gated reply must send no PCM", 0, session.socket.appends())
+
+        session.socket.deliver("""{"type":"response.done"}""")
+        session.audio.playbackActive = false
         session.audio.releasePlayback()
 
         assertFalse("the gate lifts once the sink is released", session.audio.inputGated)
@@ -218,7 +222,8 @@ class HalfDuplexLifecycleTest {
         assertEquals("no reply may reopen the record", 1, session.audio.opens)
         assertEquals(MicHealthState.Paused, session.client.micHealthState.value)
 
-        // Only when reply #2 has drained and released may the gate lift.
+        // Only when reply #2 has ended and drained may the gate lift.
+        session.socket.deliver("""{"type":"response.done"}""")
         session.audio.playbackActive = false
         session.audio.releasePlayback()
 
@@ -249,6 +254,8 @@ class HalfDuplexLifecycleTest {
         session.socket.deliver(AUDIO_DELTA)
         assertTrue(session.audio.inputGated)
 
+        // The gate lifts only once reply #2 has ended and its audio has drained.
+        session.socket.deliver("""{"type":"response.done"}""")
         session.audio.playbackActive = false
         session.audio.releasePlayback()
 
@@ -330,30 +337,134 @@ class HalfDuplexLifecycleTest {
         assertEquals(MicHealthState.Idle, session.client.micHealthState.value)
     }
 
+    @Test
+    fun oneDrainedSinkLiftsTheGateForBothRepliesThatSharedIt() {
+        // The live `2d9b107e` sequence: reply #1 plays and calls a tool, reply #2 is queued into the
+        // same still-draining sink, and both leave it in one release.
+        val session = halfDuplexSession()
+        session.open()
+
+        session.firstReplyPlaysAndCallsATool()
+        session.sendToolResult(1)
+        session.socket.deliver("""{"type":"response.created"}""")
+        session.socket.deliver(AUDIO_DELTA)
+        session.socket.deliver("""{"type":"response.done"}""")
+
+        assertEquals(MicHealthState.Paused, session.client.micHealthState.value)
+        assertTrue(session.audio.inputGated)
+
+        // The one sink drains and releases, so both replies' audio has been heard.
+        session.audio.playbackActive = false
+        session.audio.releasePlayback()
+
+        assertFalse("one drained sink finishes both replies", session.audio.inputGated)
+        assertTrue(session.client.isSpeakActive.value)
+        assertEquals(MicHealthState.Active, session.client.micHealthState.value)
+        assertFalse(
+            "the stuck status must clear",
+            session.client.status.value.startsWith("Voice assistant is answering"),
+        )
+        assertTrue(session.log.ofKind("duplex.resume").isNotEmpty())
+        assertFalse(
+            "a merged drain is not a superseded release",
+            session.log.outcomes("duplex.hold", "reason").contains("superseded_release"),
+        )
+    }
+
+    @Test
+    fun aReleaseBeforeTheSecondReplyFinishesHoldsTheGateUntilItDoes() {
+        val session = halfDuplexSession()
+        session.open()
+
+        session.firstReplyPlaysAndCallsATool()
+        session.sendToolResult(1)
+        session.socket.deliver("""{"type":"response.created"}""")
+        session.socket.deliver(AUDIO_DELTA)
+
+        // Reply #1's audio drains first, before reply #2 has reported response.done.
+        session.audio.playbackActive = false
+        session.audio.releasePlayback()
+
+        assertTrue("reply #2 is still in flight", session.audio.inputGated)
+        assertEquals("duplex.hold", session.log.lastDuplexKind())
+
+        session.socket.deliver("""{"type":"response.done"}""")
+
+        assertFalse("reply #2 ended and its audio already drained", session.audio.inputGated)
+        assertEquals(MicHealthState.Active, session.client.micHealthState.value)
+    }
+
+    @Test
+    fun aMuteDuringAReplyStaysMutedAfterTheGateLifts() {
+        val session = halfDuplexSession()
+        session.open()
+        session.finishReply()
+        assertEquals(MicHealthState.Active, session.client.micHealthState.value)
+
+        session.socket.deliver("""{"type":"response.created"}""")
+        session.socket.deliver(AUDIO_DELTA)
+        session.audio.playbackActive = true
+        session.client.stopSpeak()
+        assertEquals(MicHealthState.Muted, session.client.micHealthState.value)
+
+        session.socket.deliver("""{"type":"response.done"}""")
+        session.audio.playbackActive = false
+        session.audio.releasePlayback()
+
+        assertEquals("gating must not unmute the user", MicHealthState.Muted, session.client.micHealthState.value)
+        assertFalse(session.client.isSpeakActive.value)
+        session.audio.captureChunk()
+        assertEquals("a muted user must still send nothing", 1, session.socket.appends())
+    }
+
+    @Test
+    fun theGateShowsPausedAndAnExplicitMuteShowsMuted() {
+        val session = halfDuplexSession()
+        session.open()
+        session.finishReply()
+        assertEquals(MicHealthState.Active, session.client.micHealthState.value)
+
+        // A reply engages the gate: the user did not ask for this, so it reads as paused.
+        session.socket.deliver("""{"type":"response.created"}""")
+        session.socket.deliver(AUDIO_DELTA)
+        session.audio.playbackActive = true
+        assertEquals(MicHealthState.Paused, session.client.micHealthState.value)
+
+        // The user asks for silence: that is a mute, and it must outrank the gate.
+        session.client.stopSpeak()
+        assertEquals(MicHealthState.Muted, session.client.micHealthState.value)
+    }
+
     private fun halfDuplexSession(): Session = session(emulator = true)
 
     private fun session(emulator: Boolean): Session {
         val audio = GatedAudio()
         val socket = ScriptedSocket()
+        val log = RecordingVoiceLog()
         val created = VoiceApiClient(
             handleToolCall = { _, _, _ -> },
             debugApiKey = "",
             audio = audio,
+            voiceLog = log,
             emulatorDetector = { emulator },
         )
         client = created
-        return Session(created, audio, socket)
+        return Session(created, audio, socket, log)
     }
 
     private class Session(
         val client: VoiceApiClient,
         val audio: GatedAudio,
         val socket: ScriptedSocket,
+        val log: RecordingVoiceLog = RecordingVoiceLog(),
     ) {
         fun open() {
             client.establishSocket { listener -> socket.listener = listener; socket }
             socket.deliver("""{"type":"session.updated"}""")
             // The greeting is a reply of its own; let it play out so the test starts from listening.
+            socket.deliver("""{"type":"response.created"}""")
+            socket.deliver(AUDIO_DELTA)
+            socket.deliver("""{"type":"response.done"}""")
             audio.playbackActive = false
             audio.releasePlayback()
         }
@@ -362,6 +473,7 @@ class HalfDuplexLifecycleTest {
         fun finishReply() {
             socket.deliver("""{"type":"response.created"}""")
             socket.deliver(AUDIO_DELTA)
+            socket.deliver("""{"type":"response.done"}""")
             audio.playbackActive = true
             audio.releasePlayback()
             audio.captureChunk()

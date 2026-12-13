@@ -15,29 +15,35 @@ package com.example.voiceapitest
  * - a `response.created` with no `response.done` yet, tracked by [onResponseStarted] and
  *   [onResponseFinished].
  *
- * It also keeps the order in which replies put audio into the shared sink. Every reply that wrote audio
- * produces exactly one release, in the order it wrote, so [onSinkReleased] ends the oldest reply holding
- * audio rather than whichever reply happens to be newest. That is what stops a superseded reply's late
- * release from opening the record under its successor.
+ * It also tracks whether a reply's audio has been heard. Replies share one sink, and a sink drains once,
+ * so a single release can finish several replies: reply #1's 1.9 s and reply #2's 3.8 s can be queued
+ * into the same `AudioTrack` and leave it together in one [onSinkReleased]. A reply's audio is therefore
+ * tagged with the sink it was written into, and a release only ends the replies in the sink that drained.
  *
- * Capture may reopen only when [isBusy] is false.
+ * Capture may reopen only when [isBusy] is false, which holds while a reply is requested, while a started
+ * reply has not ended, or while its audio sits in a sink. A reply that ended and drained is finished, so a
+ * release can never leave the gate engaged forever.
  */
 internal class ReplyTracker {
     private val lock = Any()
 
+    private class Reply {
+        var done = false
+
+        /** The sink holding this reply's audio, or null when it has none left to hear. */
+        var sink: Int? = null
+    }
+
     /** Requests this client sent that the server has not answered with `response.created` yet. */
     private var requested = 0
 
-    /** Replies that started and have not ended. */
-    private val live = LinkedHashSet<Int>()
-
-    /** Replies that wrote audio into the sink and whose release has not arrived yet, in write order. */
-    private val audioOwners = ArrayDeque<Int>()
+    /** Replies that started and have not both ended and drained, in start order. */
+    private val live = LinkedHashMap<Int, Reply>()
 
     private var generation = 0
 
-    /** The newest reply, which is the one a reply-starting event or a delta belongs to. */
-    private var newest = 0
+    /** The sink currently collecting audio. A drain closes it and opens the next one. */
+    private var sink = 0
 
     /**
      * A `response.create` went out, so a reply is coming before the server confirms it. Capture has to
@@ -62,37 +68,43 @@ internal class ReplyTracker {
     fun onResponseStarted(): Int = synchronized(lock) {
         if (requested > 0) requested -= 1
         val started = ++generation
-        live += started
-        newest = started
+        live[started] = Reply()
         started
     }
 
-    /** Audio of the newest reply is reaching the sink, so a later release belongs to it. */
+    /**
+     * Audio of the newest reply is reaching the sink. A reply that keeps writing stays in the same sink,
+     * however many deltas it sends.
+     */
     fun onAudioWritten() = synchronized(lock) {
-        if (newest == 0 || audioOwners.contains(newest)) return@synchronized
-        audioOwners.addLast(newest)
+        val newest = live.values.lastOrNull() ?: return@synchronized
+        if (newest.sink == null) newest.sink = sink
     }
 
     /**
-     * A reply reported `response.done`. The event carries no id, and the server finishes a reply before
-     * it starts the next, so this is the newest live reply. A reply that still holds audio in the sink is
-     * left for its release, because capture may only reopen once that audio has really been heard.
+     * A reply reported `response.done`. The event carries no id, and because the server answers one reply
+     * at a time, replies end in the order they started, so this is the newest reply that has not reported
+     * it yet. A reply with no audio left to hear ends here; one still playing waits for its sink.
      */
     fun onResponseFinished() = synchronized(lock) {
-        live.lastOrNull { !audioOwners.contains(it) }?.let(live::remove)
+        val ending = live.values.lastOrNull { !it.done } ?: return@synchronized
+        ending.done = true
+        pruneFinished()
     }
 
     /**
-     * The sink drained, stopped and was released, which ends the oldest reply still holding audio in it.
-     * A superseded reply's late release therefore ends a reply whose audio already drained, and changes
-     * nothing about the reply still playing.
+     * The sink drained, stopped and was released, so every reply whose audio was queued into it has now
+     * been heard, however many replies that is.
      *
-     * This is also the fallback for a `response.done` that never arrives: a reply whose audio drained
-     * without it is finished here, so the microphone cannot stay paused for the session. Returns whether
-     * any reply is still busy.
+     * This is also the fallback for a `response.done` that never arrives: a reply in that sink has no
+     * audio left, so nothing is left to wait for. Returns whether any reply is still busy.
      */
     fun onSinkReleased(): Boolean = synchronized(lock) {
-        audioOwners.removeFirstOrNull()?.let(live::remove)
+        for (reply in live.values) {
+            if (reply.sink == sink) reply.sink = null
+        }
+        sink += 1
+        pruneFinished()
         requested > 0 || live.isNotEmpty()
     }
 
@@ -100,10 +112,13 @@ internal class ReplyTracker {
     fun reset() = synchronized(lock) {
         requested = 0
         live.clear()
-        audioOwners.clear()
-        newest = 0
+        sink = 0
     }
 
-    /** True while a reply is requested or has started and not ended. */
+    /** True while a reply is requested, or started and not both ended and drained. */
     fun isBusy(): Boolean = synchronized(lock) { requested > 0 || live.isNotEmpty() }
+
+    private fun pruneFinished() {
+        live.values.removeAll { it.done && it.sink == null }
+    }
 }
