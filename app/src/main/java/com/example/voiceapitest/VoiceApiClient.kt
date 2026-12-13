@@ -245,7 +245,8 @@ class VoiceApiClient internal constructor(
      * a reopen wrong is re-checked here rather than at the moment the reply started: the user may have
      * muted, muted and unmuted, disconnected or hit a focus loss while the reply played.
      */
-    private fun resumeCaptureAfterHalfDuplex(reason: String, needsHalfDuplex: Boolean = true) {        if (!duplexPaused) return
+    private fun resumeCaptureAfterHalfDuplex(reason: String, needsHalfDuplex: Boolean = true) {
+        if (!duplexPaused) return
         duplexPaused = false
         micHealth.setPaused(false)
         val wanted = (!needsHalfDuplex || mutableHalfDuplex.value) &&
