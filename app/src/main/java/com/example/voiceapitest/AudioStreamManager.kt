@@ -62,6 +62,16 @@ internal interface AudioEngine {
         set(_) {
         }
 
+    /**
+     * True while capture keeps running but its audio must not leave the app. Half duplex sets this for
+     * the length of a reply and for a mute, so the record never has to be closed and reopened: on the
+     * emulator every close and reopen is a fresh `pcm_prepare`, and that is where capture dies.
+     */
+    var inputGated: Boolean
+        get() = false
+        set(_) {
+        }
+
     /** Invoked once the capture path gives up on the microphone and stops for good. */
     var onCaptureFailed: (() -> Unit)?
         get() = null
@@ -169,6 +179,13 @@ internal class AudioStreamManager internal constructor(
 
     @Volatile
     override var halfDuplex: Boolean = false
+
+    @Volatile
+    override var inputGated: Boolean = false
+
+    /** Whether the last chunk was dropped, so the gate is logged on each transition instead of per read. */
+    @Volatile
+    private var gateLogged = false
 
     @Volatile
     private var playbackFramesWritten = 0L
@@ -362,6 +379,17 @@ internal class AudioStreamManager internal constructor(
                 // Real data arrived after a watchdog stop that lost the race, so this source is healthy
                 // again: a later fault on it is a genuine read error, not the stall already logged.
                 stalledSource = null
+                if (inputGated) {
+                    // The record keeps running so the HAL never re-prepares it; only the audio is dropped.
+                    // Nothing read while gated may reach the buffer either, or the assistant's own voice
+                    // would be sent back once the gate lifts.
+                    audioBuffer.clear()
+                    totalSamples = 0
+                    audioLevel.value = 0f
+                    publishGate(gated = true, at = at)
+                    continue
+                }
+                publishGate(gated = false, at = at)
                 val data = floatBuffer.copyOf(read)
 
                 var sum = 0.0
@@ -409,6 +437,19 @@ internal class AudioStreamManager internal constructor(
             endMicSession()
             audioLevel.value = 0f
         }
+    }
+
+    /**
+     * Keeps the capture watch alive while the gate drops audio, and logs each transition once instead of
+     * per read. The read still happened, so the stall clock has to move; the samples are not measured,
+     * because a dropped chunk is not a silent microphone.
+     */
+    private fun publishGate(gated: Boolean, at: Long) {
+        if (gated) micDiagnostics.gateTick(at)
+        if (gateLogged == gated) return
+        gateLogged = gated
+        voiceLog.log("mic.gate", mapOf("gated" to gated))
+        Log.d(LOG_TAG, "Audio capture gate gated=$gated")
     }
 
     /**

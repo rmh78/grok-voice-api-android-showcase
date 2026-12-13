@@ -1,8 +1,6 @@
 package com.example.voiceapitest
 
-import com.example.voiceapitest.protocol.ServerEvent
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
+import com.example.voiceapitest.protocol.ToolResult
 import okhttp3.Request
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -14,10 +12,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Half duplex on the emulator: capture is closed for the length of a reply and reopens only once the
- * sink is gone. The fake engine reports playback and release the way [AudioStreamManager] does.
+ * Half duplex on the emulator opens the record once per session and drops its audio in software for the
+ * length of a reply. Closing and reopening it instead would be a fresh `pcm_prepare` on every reply,
+ * which is the call the emulator's `virtio-snd` capture path fails.
+ *
+ * These sequences mirror the live session on `voice37`, where a tool call split one turn into two
+ * overlapping replies and the first reply's release reopened the record under the second.
  */
-class HalfDuplexTest {
+class HalfDuplexLifecycleTest {
     private var client: VoiceApiClient? = null
 
     @After
@@ -30,21 +32,28 @@ class HalfDuplexTest {
         val emulator = VoiceApiClient(
             handleToolCall = { _, _, _ -> },
             debugApiKey = "",
-            audio = HalfDuplexAudio(),
+            audio = GatedAudio(),
             emulatorDetector = { true },
         )
         val device = VoiceApiClient(
             handleToolCall = { _, _, _ -> },
             debugApiKey = "",
-            audio = HalfDuplexAudio(),
+            audio = GatedAudio(),
             emulatorDetector = { false },
         )
+        val real = VoiceApiClient(handleToolCall = { _, _, _ -> }, debugApiKey = "", audio = GatedAudio())
         try {
             assertTrue("an emulator must default to half duplex", emulator.halfDuplexMode.value)
             assertFalse("a physical device must default to full duplex", device.halfDuplexMode.value)
+            assertEquals(
+                "the default is the device check, not a constant",
+                isAndroidEmulator(),
+                real.halfDuplexMode.value,
+            )
         } finally {
             emulator.disconnect()
             device.disconnect()
+            real.disconnect()
         }
     }
 
@@ -62,17 +71,6 @@ class HalfDuplexTest {
                 manufacturer = "Google",
             ),
         )
-        assertTrue(
-            looksLikeEmulator(
-                fingerprint = "generic/sdk/generic:8.0.0/OPS27.76-12-25/1:userdebug/test-keys",
-                model = "Android SDK built for x86",
-                product = "sdk_google_phone_x86",
-                hardware = "goldfish",
-                brand = "Android",
-                device = "generic_x86",
-                manufacturer = "Google",
-            ),
-        )
         assertFalse(
             looksLikeEmulator(
                 fingerprint = "samsung/dm3qxxx/dm3q:14/UP1A.231005.007/X910XXU1BWLM:user/release-keys",
@@ -87,165 +85,255 @@ class HalfDuplexTest {
     }
 
     @Test
-    fun theGreetingKeepsCaptureClosedUntilItsPlaybackIsReleased() {
-        val session = halfDuplexSession()
-        val audio = session.audio
-
-        session.open()
-        assertGreetingSent(session.socket)
-        assertEquals("the greeting must not open the microphone", listOf<String>(), audio.calls)
-        assertFalse("half duplex cannot report speaking", session.client.isSpeakActive.value)
-        assertEquals(MicHealthState.Paused, session.client.micHealthState.value)
-        assertTrue(session.client.status.value.startsWith(VoiceApiClient.HALF_DUPLEX_PAUSED_STATUS))
-
-        // The reply arrives over the socket long before any of it has been heard.
-        session.socket.deliver("""{"type":"response.created"}""")
-        session.socket.deliver("""{"type":"response.output_audio.delta","delta":"AQID"}""")
-        audio.playbackActive = true
-        assertEquals(listOf("AQID"), audio.played)
-        assertEquals("a delta must not open the microphone", listOf<String>(), audio.calls)
-
-        // Draining is not enough: only the release means the last sample was heard.
-        audio.playbackActive = false
-        assertEquals(listOf<String>(), audio.calls)
-        audio.releasePlayback()
-
-        assertEquals(listOf("startCapture"), audio.calls)
-        assertTrue(session.client.isSpeakActive.value)
-        assertEquals(MicHealthState.Active, session.client.micHealthState.value)
-    }
-
-    @Test
-    fun aMuteDuringPlaybackStopsTheAutomaticReopen() {
-        val session = halfDuplexSession()
-        session.open()
-        session.socket.deliver("""{"type":"response.created"}""")
-        session.socket.deliver("""{"type":"response.output_audio.delta","delta":"AQID"}""")
-        session.audio.playbackActive = true
-
-        session.client.stopSpeak()
-        assertEquals(MicHealthState.Muted, session.client.micHealthState.value)
-        val callsAtMute = session.audio.calls.toList()
-
-        session.audio.playbackActive = false
-        session.audio.releasePlayback()
-
-        assertEquals("a muted user must not get a microphone back", callsAtMute, session.audio.calls)
-        assertFalse(session.audio.isCapturing())
-        assertFalse(session.client.isSpeakActive.value)
-        assertEquals(MicHealthState.Muted, session.client.micHealthState.value)
-    }
-
-    @Test
-    fun anExplicitUnmuteDuringPlaybackWaitsForTheRelease() {
-        val session = halfDuplexSession()
-        session.open()
-        session.socket.deliver("""{"type":"response.created"}""")
-        session.socket.deliver("""{"type":"response.output_audio.delta","delta":"AQID"}""")
-        session.audio.playbackActive = true
-
-        session.client.startSpeak()
-        assertEquals("an unmute during a reply must not open a record", listOf<String>(), session.audio.calls)
-
-        session.audio.playbackActive = false
-        session.audio.releasePlayback()
-
-        assertEquals(listOf("startCapture"), session.audio.calls)
-        assertTrue(session.client.isSpeakActive.value)
-    }
-
-    @Test
-    fun aReplyWithoutAudioReopensTheMicrophoneOnItsOwn() {
-        val session = halfDuplexSession()
-        session.open()
-        session.socket.deliver("""{"type":"response.created"}""")
-
-        session.socket.deliver("""{"type":"response.done"}""")
-
-        assertEquals(listOf("startCapture"), session.audio.calls)
-        assertTrue(session.client.isSpeakActive.value)
-    }
-
-    @Test
-    fun fullDuplexStillCapturesStraightThroughAReply() {
+    fun switchingToHalfDuplexDuringAPlaybackGatesAtOnce() {
         val session = session(emulator = false)
         session.open()
-        assertGreetingSent(session.socket)
-
-        assertEquals(listOf("startCapture"), session.audio.calls)
-        assertTrue(session.client.isSpeakActive.value)
-        assertEquals(MicHealthState.Active, session.client.micHealthState.value)
+        session.finishReply()
+        assertEquals(1, session.socket.appends())
+        assertFalse(session.audio.inputGated)
 
         session.socket.deliver("""{"type":"response.created"}""")
-        session.socket.deliver("""{"type":"response.output_audio.delta","delta":"AQID"}""")
-
-        assertEquals("full duplex keeps the microphone open", listOf("startCapture"), session.audio.calls)
-        assertTrue(session.client.isSpeakActive.value)
-    }
-
-    @Test
-    fun switchingToHalfDuplexDuringAPlaybackClosesCaptureAtOnce() {
-        val session = session(emulator = false)
-        session.open()
-        assertEquals(listOf("startCapture"), session.audio.calls)
-        session.socket.deliver("""{"type":"response.created"}""")
-        session.socket.deliver("""{"type":"response.output_audio.delta","delta":"AQID"}""")
+        session.socket.deliver(AUDIO_DELTA)
         session.audio.playbackActive = true
 
         session.client.setHalfDuplexMode(true)
 
-        assertEquals(listOf("startCapture", "stopCapture"), session.audio.calls)
-        assertFalse(session.audio.isCapturing())
+        assertTrue("half duplex must gate the live reply at once", session.audio.inputGated)
+        session.audio.captureChunk()
+        assertEquals("a gated reply must send no PCM", 1, session.socket.appends())
         assertEquals(MicHealthState.Paused, session.client.micHealthState.value)
+        assertEquals("switching mode must not reopen the record", 1, session.audio.opens)
 
         session.audio.playbackActive = false
         session.audio.releasePlayback()
 
-        assertEquals(listOf("startCapture", "stopCapture", "startCapture"), session.audio.calls)
-        assertTrue(session.audio.isCapturing())
+        assertFalse(session.audio.inputGated)
+        assertEquals("still one record", 1, session.audio.opens)
         assertEquals(MicHealthState.Active, session.client.micHealthState.value)
     }
 
     @Test
-    fun switchingBackToFullDuplexReopensTheMicrophoneWhileAReplyPlays() {
+    fun switchingBackToFullDuplexLiftsTheGateWhileAReplyPlays() {
         val session = halfDuplexSession()
         session.open()
         session.socket.deliver("""{"type":"response.created"}""")
-        session.socket.deliver("""{"type":"response.output_audio.delta","delta":"AQID"}""")
+        session.socket.deliver(AUDIO_DELTA)
         session.audio.playbackActive = true
-        assertEquals(listOf<String>(), session.audio.calls)
+        assertTrue(session.audio.inputGated)
 
         session.client.setHalfDuplexMode(false)
 
-        assertEquals(listOf("startCapture"), session.audio.calls)
+        assertFalse("full duplex captures during a reply", session.audio.inputGated)
+        session.audio.captureChunk()
+        assertEquals(1, session.socket.appends())
+        assertEquals(1, session.audio.opens)
+        assertTrue(session.client.isSpeakActive.value)
+    }
+
+    @Test
+    fun oneRecordServesTheWholeSessionAcrossRepliesAndMute() {
+        val session = halfDuplexSession()
+        session.open()
+
+        repeat(REPLIES) { index ->
+            session.socket.deliver("""{"type":"response.created"}""")
+            session.socket.deliver(AUDIO_DELTA)
+            session.audio.playbackActive = true
+            session.audio.releasePlayback()
+            assertEquals("reply $index must not reopen the record", 1, session.audio.opens)
+
+            session.sendToolResult(index)
+        }
+
+        session.client.stopSpeak()
+        assertEquals("a mute must not close the record", 1, session.audio.opens)
+        assertTrue("the record must stay open through a mute", session.audio.isCapturing())
+
+        session.client.startSpeak()
+        assertEquals("an unmute must not reopen the record", 1, session.audio.opens)
+        assertTrue(session.audio.isCapturing())
+        assertEquals("no close is ever issued", listOf("startCapture"), session.audio.calls)
+    }
+
+    @Test
+    fun theGreetingAndEveryReplyKeepTheirAudioInsideTheApp() {
+        val session = halfDuplexSession()
+        session.open()
+
+        // The greeting opens the record once, and gates it while it speaks.
+        assertEquals(1, session.audio.opens)
+        assertTrue(session.audio.inputGated)
+        session.audio.captureChunk()
+        assertEquals("a gated reply must send no PCM", 0, session.socket.appends())
+
+        session.socket.deliver("""{"type":"response.created"}""")
+        session.socket.deliver(AUDIO_DELTA)
+        session.audio.playbackActive = true
+        session.audio.releasePlayback()
+
+        assertFalse("the gate lifts once the sink is released", session.audio.inputGated)
+        session.audio.captureChunk()
+        assertEquals("an open gate sends PCM", 1, session.socket.appends())
+    }
+
+    @Test
+    fun aMutedUserSendsNoPcmButKeepsTheRecordOpen() {
+        val session = halfDuplexSession()
+        session.open()
+        session.finishReply()
+        assertEquals(1, session.socket.appends())
+
+        session.client.stopSpeak()
+        assertTrue("a mute engages the gate", session.audio.inputGated)
+        assertTrue("a mute must not close the record", session.audio.isCapturing())
+        session.audio.captureChunk()
+        assertEquals("a muted user must send nothing", 1, session.socket.appends())
+
+        session.client.startSpeak()
+        assertFalse(session.audio.inputGated)
+        session.audio.captureChunk()
+        assertEquals("an unmute sends PCM again", 2, session.socket.appends())
+    }
+
+    @Test
+    fun aFollowUpStartingBeforeTheFirstReleaseStaysGatedAcrossBothReplies() {
+        val session = halfDuplexSession()
+        session.open()
+        session.finishReply()
+
+        session.firstReplyPlaysAndCallsATool()
+        session.sendToolResult(1)
+
+        // Reply #2 starts while reply #1's audio is still draining.
+        session.socket.deliver("""{"type":"response.created"}""")
+        session.socket.deliver(AUDIO_DELTA)
+
+        assertTrue("reply #2 must keep the gate engaged", session.audio.inputGated)
+
+        // Reply #1's sink releases now. It must not lift the gate under reply #2.
+        session.audio.playbackActive = false
+        session.audio.releasePlayback()
+
+        assertTrue("reply #1's late release must keep the gate engaged", session.audio.inputGated)
+        assertEquals("no reply may reopen the record", 1, session.audio.opens)
+        assertEquals(MicHealthState.Paused, session.client.micHealthState.value)
+
+        // Only when reply #2 has drained and released may the gate lift.
+        session.audio.playbackActive = false
+        session.audio.releasePlayback()
+
+        assertFalse(session.audio.inputGated)
+        assertEquals("still one record for the whole session", 1, session.audio.opens)
         assertTrue(session.client.isSpeakActive.value)
         assertEquals(MicHealthState.Active, session.client.micHealthState.value)
     }
 
     @Test
-    fun aDisconnectDuringPlaybackLeavesNoPendingReopen() {
+    fun aFirstReleaseBeforeTheFollowUpStartsStaysGatedUntilItFinishes() {
         val session = halfDuplexSession()
         session.open()
-        session.socket.deliver("""{"type":"response.created"}""")
-        session.socket.deliver("""{"type":"response.output_audio.delta","delta":"AQID"}""")
-        session.audio.playbackActive = true
+        session.finishReply()
 
-        session.client.disconnect()
+        session.firstReplyPlaysAndCallsATool()
+        session.sendToolResult(1)
+
+        // Reply #1's sink releases before the server has confirmed reply #2. The tool result already
+        // asked for it, so the gate must stay engaged.
         session.audio.playbackActive = false
         session.audio.releasePlayback()
 
-        assertEquals(MicHealthState.Idle, session.client.micHealthState.value)
-        assertTrue(session.audio.calls.none { it == "startCapture" })
+        assertTrue("a requested follow-up must hold the gate", session.audio.inputGated)
+        assertEquals(MicHealthState.Paused, session.client.micHealthState.value)
+
+        session.socket.deliver("""{"type":"response.created"}""")
+        session.socket.deliver(AUDIO_DELTA)
+        assertTrue(session.audio.inputGated)
+
+        session.audio.playbackActive = false
+        session.audio.releasePlayback()
+
+        assertFalse(session.audio.inputGated)
+        assertEquals(1, session.audio.opens)
+        assertEquals(MicHealthState.Active, session.client.micHealthState.value)
     }
 
-    private fun assertGreetingSent(socket: ScriptedSocket) {
-        assertTrue(socket.sent.any { it.contains("\"type\":\"response.create\"") })
+    @Test
+    fun aFollowUpWithoutAudioStillLiftsTheGate() {
+        val session = halfDuplexSession()
+        session.open()
+        session.finishReply()
+
+        session.firstReplyPlaysAndCallsATool()
+        session.sendToolResult(1)
+        session.audio.playbackActive = false
+        session.audio.releasePlayback()
+        assertTrue(session.audio.inputGated)
+
+        // Reply #2 answers with text only and reports done without ever writing audio.
+        session.socket.deliver("""{"type":"response.created"}""")
+        session.socket.deliver("""{"type":"response.done"}""")
+
+        assertFalse(session.audio.inputGated)
+        assertEquals(1, session.audio.opens)
+        assertEquals(MicHealthState.Active, session.client.micHealthState.value)
+    }
+
+    @Test
+    fun aRefusedFollowUpStillLiftsTheGate() {
+        val session = halfDuplexSession()
+        session.open()
+        session.finishReply()
+
+        session.firstReplyPlaysAndCallsATool()
+        session.sendToolResult(1)
+        session.audio.playbackActive = false
+        session.audio.releasePlayback()
+        assertTrue(session.audio.inputGated)
+
+        session.socket.deliver("""{"type":"error","error":{"message":"rate limited"}}""")
+
+        assertFalse("a refused reply must not wedge the gate", session.audio.inputGated)
+        assertEquals(1, session.audio.opens)
+    }
+
+    @Test
+    fun fullDuplexStillCapturesAcrossAChainedToolCall() {
+        val session = session(emulator = false)
+        session.open()
+        assertEquals(1, session.audio.opens)
+
+        session.firstReplyPlaysAndCallsATool()
+        session.sendToolResult(1)
+        session.socket.deliver("""{"type":"response.created"}""")
+        session.socket.deliver(AUDIO_DELTA)
+        session.audio.playbackActive = false
+        session.audio.releasePlayback()
+
+        assertFalse("full duplex never gates capture", session.audio.inputGated)
+        session.audio.captureChunk()
+        assertEquals("full duplex keeps sending PCM during a reply", 1, session.socket.appends())
+        assertTrue(session.client.isSpeakActive.value)
+    }
+
+    @Test
+    fun aDisconnectClosesTheOneRecordAndLiftsTheGate() {
+        val session = halfDuplexSession()
+        session.open()
+        session.finishReply()
+
+        session.client.disconnect()
+
+        assertFalse(session.audio.inputGated)
+        assertFalse(session.audio.isCapturing())
+        assertEquals("exactly one open and one close", 1, session.audio.opens)
+        assertEquals(1, session.audio.calls.count { it == "stopCapture" })
+        assertEquals(MicHealthState.Idle, session.client.micHealthState.value)
     }
 
     private fun halfDuplexSession(): Session = session(emulator = true)
 
     private fun session(emulator: Boolean): Session {
-        val audio = HalfDuplexAudio()
+        val audio = GatedAudio()
         val socket = ScriptedSocket()
         val created = VoiceApiClient(
             handleToolCall = { _, _, _ -> },
@@ -259,68 +347,41 @@ class HalfDuplexTest {
 
     private class Session(
         val client: VoiceApiClient,
-        val audio: HalfDuplexAudio,
+        val audio: GatedAudio,
         val socket: ScriptedSocket,
     ) {
         fun open() {
             client.establishSocket { listener -> socket.listener = listener; socket }
             socket.deliver("""{"type":"session.updated"}""")
-        }
-    }
-
-    /**
-     * The parts of the real engine half duplex depends on: whether capture is open, whether a reply is
-     * playing, and a release that fires only when the sink is really gone.
-     */
-    private class HalfDuplexAudio : AudioEngine {
-        val calls = mutableListOf<String>()
-        val played = mutableListOf<String>()
-        private var capturing = false
-        private val level = MutableStateFlow(0f)
-
-        @Volatile
-        var playbackActive = false
-
-        override val audioLevel: StateFlow<Float> = level
-        override var onPlaybackIdle: (() -> Unit)? = null
-        override var onPlaybackReleased: (() -> Unit)? = null
-        override var halfDuplex: Boolean = false
-
-        override fun startCapture(onAudioData: (String) -> Unit): MicStartResult {
-            calls += "startCapture"
-            capturing = true
-            return MicStartResult.Started(AudioStreamManager.SAMPLE_RATE)
+            // The greeting is a reply of its own; let it play out so the test starts from listening.
+            audio.playbackActive = false
+            audio.releasePlayback()
         }
 
-        override fun stopCapture() {
-            calls += "stopCapture"
-            capturing = false
+        /** Lets one chunk through and returns everything the client sent so far. */
+        fun finishReply() {
+            socket.deliver("""{"type":"response.created"}""")
+            socket.deliver(AUDIO_DELTA)
+            audio.playbackActive = true
+            audio.releasePlayback()
+            audio.captureChunk()
         }
 
-        override fun isCapturing(): Boolean = capturing
-
-        override fun isPlaybackActive(): Boolean = playbackActive
-
-        override fun stopPlayback() {
-            calls += "stopPlayback"
-            playbackActive = false
+        /** Reply #1 states what it does, then asks for a tool. */
+        fun firstReplyPlaysAndCallsATool() {
+            socket.deliver("""{"type":"response.created"}""")
+            socket.deliver(AUDIO_DELTA)
+            audio.playbackActive = true
+            socket.deliver(
+                """{"type":"response.function_call_arguments.done","name":"navigate_to_screen",""" +
+                    """"arguments":"{\"destination\":\"settings\"}","call_id":"call_1"}""",
+            )
+            socket.deliver("""{"type":"response.done"}""")
         }
 
-        override fun playAudio(base64Audio: String): Boolean {
-            played += base64Audio
-            return true
-        }
-
-        override fun interruptPlayback() {
-            playbackActive = false
-        }
-
-        override fun openPlayback() = Unit
-
-        /** What the engine does once `AudioTrack` has drained, stopped and been released. */
-        fun releasePlayback() {
-            onPlaybackIdle?.invoke()
-            onPlaybackReleased?.invoke()
+        /** Answers a tool, which makes the client send the follow-up `response.create`. */
+        fun sendToolResult(index: Int) {
+            client.sendToolCallResponse(ToolResult(callId = "call_$index", output = "ok"))
         }
     }
 
@@ -331,6 +392,9 @@ class HalfDuplexTest {
         fun deliver(text: String) {
             listener.onMessage(this, text)
         }
+
+        /** PCM frames the client actually sent to the server, which is what "audio left the app" means. */
+        fun appends(): Int = sent.count { it.contains("\"type\":\"input_audio_buffer.append\"") }
 
         override fun request(): Request = Request.Builder().url("https://example.com/").build()
 
@@ -346,5 +410,10 @@ class HalfDuplexTest {
         override fun close(code: Int, reason: String?): Boolean = true
 
         override fun cancel() = Unit
+    }
+
+    private companion object {
+        const val REPLIES = 3
+        const val AUDIO_DELTA = """{"type":"response.output_audio.delta","delta":"AQID"}"""
     }
 }

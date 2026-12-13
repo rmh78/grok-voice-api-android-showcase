@@ -214,17 +214,19 @@ class MicHealthStateTest {
     }
 
     @Test
-    fun aHalfDuplexPauseIsReportedAsPausedRatherThanMutedOrSilent() {
+    fun aHalfDuplexPauseOutranksAnOpenRecord() {
         val monitor = monitor()
         monitor.setConnected(true)
         monitor.setConditions(MicCaptureConditions(active = true))
         assertEquals(MicHealthState.Active, monitor.state.value)
 
+        // Half duplex keeps the record open for the session, so the pause has to win over `active`.
         monitor.setPaused(true)
-        monitor.setConditions(MicCaptureConditions(active = false))
         assertEquals(MicHealthState.Paused, monitor.state.value)
-
         monitor.setConditions(MicCaptureConditions(active = true))
+        assertEquals("an open record must not clear the gate", MicHealthState.Paused, monitor.state.value)
+
+        monitor.setPaused(false)
         assertEquals(MicHealthState.Active, monitor.state.value)
     }
 
@@ -242,8 +244,9 @@ class MicHealthStateTest {
     fun aPausedCaptureNeverReportsSilence() {
         val monitor = monitor()
         monitor.setConnected(true)
+        // The record is open and delivering, but the gate drops its audio: that is not silence.
+        monitor.setConditions(MicCaptureConditions(active = true, silent = true))
         monitor.setPaused(true)
-        monitor.setConditions(MicCaptureConditions(active = false, silent = true))
 
         assertEquals(MicHealthState.Paused, monitor.state.value)
         assertFalse(micStatusHint(MicHealthState.Paused)!!.contains("All-zero"))

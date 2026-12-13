@@ -23,13 +23,9 @@ import kotlin.math.sin
  * - a stop/start cycle must leave no record, thread or watchdog behind, so repeated mute and unmute
  *   cannot exhaust the audio HAL;
  * - capture must keep delivering frames while playback runs, so full duplex does not starve the mic;
- * - half duplex must keep the record closed until the sink has drained, stopped and been released,
- *   so the emulator's TinyALSA backend never has to serve `TinyalsaSink` and `TinyalsaSource` at once.
- *
- * The half-duplex case asserts the sequencing and that the record opens and delivers frames. It does
- * not assert that those frames are non-zero: on `voice37`, opening and closing records repeatedly
- * makes `pcm_prepare` fail for `isOut=0` even with no playback involved (measured, see the PR), so an
- * audibility assertion here would fail on the emulator rather than on the code under test.
+ * - half duplex must keep the single record open and audible across replies and a mute, dropping its
+ *   audio instead of closing it, because on `voice37` every close and reopen is a fresh `pcm_prepare`
+ *   that can fail for `isOut=0`.
  */
 @RunWith(AndroidJUnit4::class)
 class MicHealthTest {
@@ -115,41 +111,55 @@ class MicHealthTest {
     }
 
     @Test
-    fun halfDuplexPlaybackThenCaptureCyclesWithoutStallingTheRecord() {
+    fun oneRecordStaysOpenAndAudibleAcrossGatedRepliesAndMute() {
         manager.halfDuplex = true
         manager.onCaptureFailed = { probe.captureFailed = true }
         val released = AtomicInteger()
         manager.onPlaybackReleased = { released.incrementAndGet() }
 
+        assertEquals(
+            MicStartResult.Started(AudioStreamManager.SAMPLE_RATE),
+            manager.startCapture(probe.onAudioData),
+        )
+        probe.awaitChunks(1, "the single record to start delivering PCM")
+
         repeat(HALF_DUPLEX_CYCLES) { index ->
             val cycle = index + 1
             val before = released.get()
+            manager.inputGated = true
+            val gatedAt = probe.chunks()
+
             manager.openPlayback()
-            val tones = List(CHUNKS_PER_BURST) { tone(it) }
-            tones.forEach { chunk ->
+            List(CHUNKS_PER_BURST) { tone(it) }.forEach { chunk ->
                 assertTrue("cycle $cycle enqueue was rejected", manager.playAudio(chunk))
             }
             manager.finishPlayback()
-
-            // Capture may not open before this fires.
             awaitCondition("cycle $cycle playback to be released", CAPTURE_TIMEOUT_MS) {
                 released.get() > before
             }
-            assertFalse("cycle $cycle still reports playback", manager.isPlaybackActive())
-            assertFalse("cycle $cycle must not capture while a sink is released", manager.isCapturing())
 
-            val delivered = probe.chunks()
-            assertEquals(
-                "cycle $cycle could not open the microphone after playback",
-                MicStartResult.Started(AudioStreamManager.SAMPLE_RATE),
-                manager.startCapture(probe.onAudioData),
-            )
-            probe.awaitChunks(delivered + 1, "cycle $cycle to deliver PCM after playback")
-            manager.stopCapture()
-            assertFalse("cycle $cycle still reports capture", manager.isCapturing())
+            assertTrue("cycle $cycle must keep the one record open", manager.isCapturing())
+            assertEquals("cycle $cycle must send no PCM while gated", gatedAt, probe.chunks())
+
+            manager.inputGated = false
+            probe.awaitChunks(gatedAt + 1, "cycle $cycle to deliver PCM once the gate lifts")
         }
 
+        manager.inputGated = true
+        val mutedAt = probe.chunks()
+        Thread.sleep(GATED_OBSERVE_MS)
+        assertEquals("a muted user must send no PCM", mutedAt, probe.chunks())
+        assertTrue("a mute must not close the record", manager.isCapturing())
+
+        manager.inputGated = false
+        probe.awaitChunks(mutedAt + 1, "PCM after unmute")
+
+        assertTrue("the record must stay open for the session", manager.isCapturing())
         assertFalse("half-duplex capture was escalated as failed", probe.captureFailed)
+        assertTrue("capture must stay audible after the replies", probe.nonZeroChunks() > 0)
+
+        manager.stopCapture()
+        assertFalse("capture still reports running after stop", manager.isCapturing())
         awaitNoThreads("an audio thread to outlive half duplex", CAPTURE_THREAD_NAMES + PLAYBACK_THREAD_NAME)
     }
 
@@ -168,17 +178,23 @@ class MicHealthTest {
     /** Counts the PCM chunks the capture loop really encoded, and the sample count of the last one. */
     private class CaptureProbe {
         private val count = AtomicInteger()
+        private val audible = AtomicInteger()
         private val lastSamples = AtomicInteger()
 
         @Volatile
         var captureFailed = false
 
         val onAudioData: (String) -> Unit = { encoded ->
-            lastSamples.set(base64Pcm16ToFloat32(encoded).size)
+            val samples = base64Pcm16ToFloat32(encoded)
+            lastSamples.set(samples.size)
+            if (samples.any { it != 0f }) audible.incrementAndGet()
             count.incrementAndGet()
         }
 
         fun chunks(): Int = count.get()
+
+        /** Chunks that carried audio rather than digital zeros. */
+        fun nonZeroChunks(): Int = audible.get()
 
         fun lastChunkSamples(): Int = lastSamples.get()
 
@@ -189,6 +205,7 @@ class MicHealthTest {
     private companion object {
         const val CYCLES = 20
         const val HALF_DUPLEX_CYCLES = 3
+        const val GATED_OBSERVE_MS = 400L
         const val BURSTS = 3
         const val CHUNKS_PER_BURST = 4
         const val CHUNK_MS = 100

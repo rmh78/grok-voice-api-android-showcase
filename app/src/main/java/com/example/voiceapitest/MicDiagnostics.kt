@@ -21,7 +21,7 @@ enum class MicHealthState(val label: String) {
     /** Transient focus loss: capture is paused and reopens by itself on `AUDIOFOCUS_GAIN`. */
     Suspended("Suspended"),
 
-    /** Half duplex: capture is intentionally closed while the assistant speaks, and reopens after. */
+    /** Half duplex: the record stays open and its audio is dropped while the assistant speaks. */
     Paused("Paused"),
     FocusLost("Focus lost"),
     Error("Error"),
@@ -126,7 +126,6 @@ internal class MicHealthMonitor {
     fun setConditions(value: MicCaptureConditions) = update {
         if (value.active && !conditions.active) errorLatched = false
         if (value.error) errorLatched = true
-        if (value.active) paused = false
         conditions = value
     }
 
@@ -277,6 +276,20 @@ internal class MicCaptureWatch(
     /** True while the current stream has a reported stall that no chunk has cleared yet. */
     fun isStalled(): Boolean = synchronized(lock) { active && stalled }
 
+    /**
+     * A read that arrived while the gate dropped its audio. The record is alive and its clock has to
+     * move, but a dropped chunk is not a silent microphone, so no silence is counted either.
+     */
+    fun keepAlive(atMs: Long) = synchronized(lock) {
+        lastChunkAt = atMs
+        stalled = false
+        zeroSince = null
+        zeroChunks = 0
+        silent = false
+        silentSince = null
+        Unit
+    }
+
     fun stop(atMs: Long): MicCaptureTotals = synchronized(lock) {
         active = false
         silent = false
@@ -294,8 +307,7 @@ internal class MicCaptureWatch(
      * state, so a replacement `AudioRecord` does not inherit the dead stream's stall window. The stall
      * clock restarts from [atMs] so a replacement that never delivers still reports a stall.
      */
-    fun restart(atMs: Long) {
-        synchronized(lock) {
+    fun restart(atMs: Long) {        synchronized(lock) {
             lastChunkAt = atMs
             lastStallAt = atMs
             stalled = false
@@ -474,6 +486,12 @@ internal class MicDiagnostics(
         emitWatchEvent(event)
         return event
     }
+
+    /**
+     * One read the gate dropped. The record is alive, so the stall clock moves, but the dropped samples
+     * are neither audible input nor a silence fault.
+     */
+    fun gateTick(atMs: Long) = watch.keepAlive(atMs)
 
     /**
      * Logs a replacement `AudioRecord` for a capture that is still open, so the `mic.open` fields are
